@@ -76,6 +76,7 @@ function session(get = reply, block = 0) {
   const window = {
     AudioPrep: { block, enabled: () => !!block },
     addEventListener: (name, fn) => (events[name] = fn),
+    removeEventListener: (name, fn) => { if (events[name] === fn) delete events[name]; },
     AudioContext: class {
       constructor() {
         return ctx;
@@ -85,10 +86,14 @@ function session(get = reply, block = 0) {
   const sandbox = {
     window,
     AbortController,
+    DOMException,
+    ReadableStream,
+    navigator: {},
     HTMLMediaElement: Media,
     document: {
       createElement: () => ({ canPlayType: () => "probably" }),
       addEventListener: window.addEventListener,
+      removeEventListener: window.removeEventListener,
       querySelectorAll: () => [media],
       querySelector: () => ({ content: "/ui/mix.js" }),
     },
@@ -114,6 +119,7 @@ function session(get = reply, block = 0) {
   });
   return {
     mixer,
+    window,
     ctx,
     starts,
     calls,
@@ -464,4 +470,203 @@ test("取消尚未点击的分谱预取并忽略迟到结果，预读请求量�
   assert.equal(m.renderer, null);
   assert.ok(calls.every(([, signal]) => signal.aborted));
   assert.equal(starts.length, 0);
+});
+
+// 用带轨号和块号的可辨认样本检查拆包与拼接。真实 FLAC/WAV 的解码由浏览器验收。
+const bufferSpan = { start_s: 60, end_s: 64.25 };
+function mockPacket(id, k) {
+  return Uint8Array.of(id, k, 0, 0, 0, 4, id, k, 7, 9);
+}
+function mockStream(chunks, codec = "flac", count = 3) {
+  return new Response(new ReadableStream({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(chunk);
+      controller.close();
+    },
+  }), { headers: {
+    "X-Frame-Count": "136000", "X-Sample-Rate": "32000", "X-Separation": "demucs",
+    "X-Voice-Count": String(count), "X-Voice-Codec": codec, "X-Block-Seconds": "2",
+  } });
+}
+function mockScore(get, count = 3) {
+  const env = session(get, 2);
+  env.data.parts = Array.from({ length: count }, (_, id) => ({ name: "声部" + id }));
+  env.window.OfflineAudioContext = class {
+    createBuffer(numberOfChannels, length, sampleRate) {
+      const arrays = Array.from({ length: numberOfChannels }, () => new Float32Array(length));
+      return { length, sampleRate, numberOfChannels, duration: length / sampleRate,
+        getChannelData: (c) => arrays[c] };
+    }
+    async decodeAudioData(raw) {
+      const [id, k, magic] = new Uint8Array(raw);
+      if (magic !== 7) throw new DOMException("不支持 FLAC", "EncodingError");
+      const audio = this.createBuffer(2, k === 2 ? 8000 : 64000, 32000);
+      for (let c = 0; c < 2; c++) audio.getChannelData(c).fill(100 * c + 10 * id + k);
+      return audio;
+    }
+  };
+  return env;
+}
+const packets = Array.from({ length: 9 }, (_, i) => mockPacket(i % 3, Math.floor(i / 3)));
+
+test("分谱在用户点击前整段准备完毕，顺序从游标和首选轨开始，循环、换轨与跳播不取网", async () => {
+  const order = [4, 5, 3, 7, 8, 6, 1, 2, 0];
+  const all = Uint8Array.from(order.flatMap((i) => [...packets[i]]));
+  // 覆盖被分割的包头、负载、单次读取跨越多个包。
+  const chunks = [all.slice(0, 1), all.slice(1, 7), all.slice(7, 64), all.slice(64)];
+  const { mixer: m, data, calls, starts, ctx, errors, timers } = mockScore(() => mockStream(chunks));
+  const changes = [];
+  const prepare = () => m.prebuffer(data, bufferSpan, 1, 1, (s, p) => changes.push([s, p]));
+  await Promise.all([prepare(), prepare()]);
+  assert.equal(ctx.state, "suspended");
+  assert.equal(m.renderer.context, null);
+  assert.equal(starts.length, 0);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], "/clips/buffer?first=1&voice=1");
+  assert.equal(timers.size, 0);
+  assert.deepEqual(changes.at(-1), ["ready", 100]);
+  assert.ok(changes.every((a, i) => !i || a[1] > changes[i - 1][1]));
+  const score = m.renderer.score;
+  assert.ok(score.chunks.every((v) => v.length === 0));
+  for (let id = 0; id < 3; id++) {
+    const audio = score.tracks[id];
+    assert.equal(audio.length, 136000);
+    for (let c = 0; c < 2; c++) {
+      const a = audio.getChannelData(c);
+      const base = c * 100 + id * 10;
+      assert.deepEqual([a[0], a[63999], a[64000], a.at(-1)], [base, base, base + 1, base + 2]);
+    }
+  }
+  await m.start(data, [1], bufferSpan, 63.25, true);
+  const first = starts[0];
+  assert.equal(first.offset, 3.25);
+  assert.equal(first.loopEnd, 4.25);
+  assert.ok(first.loop);
+  ctx.currentTime = first.when + 0.7;
+  assert.ok(m.switchVoices([1, 0, 2], m.time));
+  assert.equal(starts.length, 3);
+  assert.ok(starts.every((s) => Math.abs((s.when - s.offset) - (first.when - first.offset)) < 1e-6));
+  assert.equal(timers.size, 0);
+  ctx.currentTime = first.when + 1.5;
+  assert.equal(m.time, 60.5);
+  m.switchVoices([2], m.time);
+  assert.ok(starts[0].stopped && starts[1].stopped && !starts[2].stopped);
+  await m.start(data, [2, 1], bufferSpan, 62.125, false);
+  assert.equal(starts.at(-1).offset, 2.125);
+  assert.equal(starts.at(-1).length, 2.125);
+  assert.equal(starts.at(-1).buffer, score.tracks[1]);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(errors, []);
+  m.reset();
+  assert.equal(score.tracks.length, 0);
+  assert.ok(calls[0][1].aborted);
+});
+
+test("缓冲中第一块到达即可起播，切走时不再发按需请求", async () => {
+  for (const cancel of [true, false]) {
+    let controller;
+    const { mixer: m, data, starts, calls, errors } = mockScore(() => {
+      const headers = mockStream([]).headers;
+      return new Response(new ReadableStream({ start(c) { controller = c; } }), { headers });
+    });
+    const loading = m.prebuffer(data, bufferSpan, 0, 0, () => {});
+    await nextTick();
+    const playing = m.start(data, [0], bufferSpan, 60.25, false);
+    await nextTick();
+    assert.equal(calls.length, 1);
+    assert.equal(starts.length, 0);
+    if (cancel) m.reset();
+    controller.enqueue(packets[0]);
+    await playing;
+    assert.equal(starts.length, cancel ? 0 : 1);
+    if (!cancel) {
+      assert.equal(starts[0].offset, 0.25);
+      assert.equal(starts[0].length, 1.75);
+      assert.equal(m.renderer.score.state, "loading");
+      for (const p of packets.slice(1)) controller.enqueue(p);
+      controller.close();
+    }
+    await loading;
+    assert.equal(calls.length, 1);
+    assert.deepEqual(errors, []);
+    m.reset();
+  }
+});
+
+test("断流、错误轨号、超长或多余数据不报就绪，手动试听与重试可恢复", async () => {
+  for (const broken of [
+    [packets[0].slice(0, 8)], [packets[1]], [Uint8Array.of(0, 0, 255, 0, 0, 0)],
+    [...packets, new Uint8Array(3)],
+  ]) {
+    let tries = 0;
+    const { mixer: m, data, calls, starts, errors } = mockScore((url) =>
+      url.includes("buffer") ? mockStream(tries++ ? packets : broken) : reply());
+    const states = [];
+    const prepare = (retry) => m.prebuffer(data, bufferSpan, 0, 0, (s) => states.push(s), retry);
+    await prepare(false);
+    assert.equal(states.at(-1), "error");
+    assert.ok(!states.includes("ready"));
+    await m.start(data, [2], bufferSpan, 62.1, false);
+    assert.equal(starts.length, 1);
+    await prepare(true);
+    assert.equal(states.at(-1), "ready");
+    assert.equal(calls.filter(([u]) => u.includes("buffer")).length, 2);
+    assert.deepEqual(errors, []);
+    m.reset();
+  }
+});
+
+test("整谱 FLAC 解码失败时只重试一次 WAV，共享已解码块和正在等待的播放", async () => {
+  const bad = packets.map((p) => p.slice());
+  bad[1][8] = 0;
+  const formats = [];
+  const { mixer: m, data, calls, starts, errors } = mockScore((_, options) => {
+    formats.push(options.headers.Accept);
+    return formats.length === 1 ? mockStream(bad) : mockStream(packets, "wav");
+  });
+  await Promise.all([
+    m.prebuffer(data, bufferSpan, 0, 0, () => {}),
+    m.start(data, [0, 1], bufferSpan, 60.5, false),
+  ]);
+  assert.equal(m.renderer.score.state, "ready");
+  assert.deepEqual(formats, ["audio/flac", "audio/wav"]);
+  assert.equal(calls[0][0], calls[1][0]);
+  assert.equal(starts.length, 2);
+  assert.deepEqual(errors, []);
+  m.reset();
+});
+
+test("禁用预读或在脚本载入时切换视图，不开整谱请求", async () => {
+  const { mixer: m, data, window, calls } = mockScore(() => mockStream(packets));
+  const lazy = () => m.prebuffer(data, bufferSpan, 0, 0, () => {});
+  window.AudioPrep.enabled = () => false;
+  await lazy();
+  window.AudioPrep.enabled = () => true;
+  const started = lazy();
+  m.cancelBuffer();
+  await started;
+  assert.equal(calls.length, 0);
+});
+
+test("详情与预取并行，只有同一份谱的同一起点可以接管请求，离开后不再取流", async () => {
+  for (const action of ["accept", "different", "hidden", "navigate"]) {
+    const { window, mixer: m, data, calls, events, timers } = mockScore(() => mockStream(packets));
+    const queued = window.PartMixer.preload(data.stemsUrl);
+    assert.equal(calls.length, 1);
+    data.queuedScore = queued;
+    if (action === "navigate") queued.cancel();
+    else if (action === "hidden") {
+      window.AudioPrep.enabled = () => false;
+      events.visibilitychange();
+    } else {
+      if (action === "different") data.stemsUrl = "/different/";
+      await m.prebuffer(data, bufferSpan, 0, 0, () => {});
+      queued.cancel();
+      assert.equal(m.renderer.score.state, "ready");
+    }
+    assert.equal(calls.length, action === "different" ? 2 : 1);
+    assert.equal(calls[0][1].aborted, action !== "accept");
+    assert.equal(timers.size, 0);
+    m.reset();
+  }
 });

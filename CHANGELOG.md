@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5.2 - 2026-12-13
+
+- Opening an instrument score with remote prebuffering enabled now prepares
+  every voice in the current excerpt. The player can start as the first
+  samples arrive and shows when all tracks are ready.
+- Switch solos, mix instruments and vocals, seek and loop from memory once
+  ready. Changes follow the same playback clock with a short crossfade.
+- Added a single lossless stream for saved and temporary parts. Interrupted
+  streams can be retried, and the player retains on-demand WAV/FLAC playback.
+- Added browser checks for offline switching, real output samples and
+  synchronization, plus tests for stream boundaries and cancellation.
+
 ## 0.5.1 - 2026-12-13
 
 - Reduced the wait before playback over a private network. The player prepares

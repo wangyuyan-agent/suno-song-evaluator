@@ -7,16 +7,17 @@ import logging
 import math
 import os
 import re
+import struct
 import threading
 import wave
-from collections.abc import Callable
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 import numpy as np
 import soundfile as sf
 from fastapi import HTTPException, Request
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import Receive, Scope, Send
 
@@ -116,31 +117,80 @@ def media_bytes(
     )
 
 
+def _block(wav: wave.Wave_read, block: int, flac: bool) -> bytes:
+    # 只切本机已经过统一增益处理的 PCM。各声部的分块位置严格相同。
+    rate = wav.getframerate()
+    frames = BLOCK_SECONDS * rate
+    pos = block * frames
+    if pos < 0 or pos >= wav.getnframes():
+        raise HTTPException(416, "声部片段已超出选段。")
+    wav.setpos(pos)
+    pcm = wav.readframes(frames)
+    buf = io.BytesIO()
+    samples = np.frombuffer(pcm, dtype="<i2").reshape(-1, wav.getnchannels())
+    sf.write(buf, samples, rate, format="FLAC" if flac else "WAV", subtype="PCM_16")
+    return buf.getvalue()
+
+
 def voice_response(
     request: Request, track: bytes, method: str, block: int | None
 ) -> Response:
     headers = {"Cache-Control": "private, no-store", "X-Separation": method}
     if block is None:
         return Response(track, media_type="audio/wav", headers=headers)
-    # 只切本机已经过统一增益处理的 PCM。各声部的分块位置严格相同。
-    with wave.open(io.BytesIO(track), "rb") as wav:
-        frames = BLOCK_SECONDS * wav.getframerate()
-        pos = block * frames
-        if pos < 0 or pos >= wav.getnframes():
-            raise HTTPException(416, "声部片段已超出选段。")
-        wav.setpos(pos)
-        pcm = wav.readframes(frames)
-        channels = wav.getnchannels()
-        rate = wav.getframerate()
-    buf = io.BytesIO()
     flac = request.headers.get("accept") == "audio/flac"
-    samples = np.frombuffer(pcm, dtype="<i2").reshape(-1, channels)
-    sf.write(buf, samples, rate, format="FLAC" if flac else "WAV", subtype="PCM_16")
+    with wave.open(io.BytesIO(track), "rb") as wav:
+        body = _block(wav, block, flac)
     headers["Vary"] = "Accept"
     return Response(
-        buf.getvalue(),
+        body,
         media_type="audio/flac" if flac else "audio/wav",
         headers=headers,
+    )
+
+
+def score_stream(
+    request: Request, stems: part_audio.Stems, first: int, voice: int
+) -> StreamingResponse:
+    """一次传完当前乐句。先交给浏览器同一时段的各声部，再交付后续时段。"""
+    tracks = stems.tracks
+    if not 0 <= voice < len(tracks) <= 6:
+        raise HTTPException(404, "找不到这个乐句的声部。")
+    with wave.open(io.BytesIO(tracks[0]), "rb") as wav:
+        frames = wav.getnframes()
+        rate = wav.getframerate()
+    blocks = math.ceil(frames / (rate * BLOCK_SECONDS))
+    if not 0 <= first < blocks <= MAX_BLOCKS:
+        raise HTTPException(416, "声部片段已超出选段。")
+    flac = request.headers.get("accept") == "audio/flac"
+
+    def packets() -> Iterator[bytes]:
+        # 只保留一块编码结果。断开请求后不再编码后续块，也不再额外缓存整套音频。
+        with ExitStack() as stack:
+            files = [
+                stack.enter_context(wave.open(io.BytesIO(t), "rb")) for t in tracks
+            ]
+            for offset in range(blocks):
+                block = (first + offset) % blocks
+                for n in range(len(files)):
+                    index = (voice + n) % len(files)
+                    audio = _block(files[index], block, flac)
+                    # 网络字节序：声部序号、时间块序号、独立 FLAC/WAV 文件字节数。
+                    yield struct.pack(">BBI", index, block, len(audio)) + audio
+
+    return StreamingResponse(
+        packets(),
+        media_type="application/octet-stream",
+        headers={
+            "Cache-Control": "private, no-store",
+            "Vary": "Accept",
+            "X-Separation": stems.method,
+            "X-Voice-Count": str(len(tracks)),
+            "X-Frame-Count": str(frames),
+            "X-Sample-Rate": str(rate),
+            "X-Block-Seconds": str(BLOCK_SECONDS),
+            "X-Voice-Codec": "flac" if flac else "wav",
+        },
     )
 
 

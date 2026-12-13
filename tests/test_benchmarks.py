@@ -114,3 +114,30 @@ def test_audition_budget_rejects_missing_and_excessive_reads():
         compare(before, after)
     with pytest.raises(ValueError, match="至少需要三轮"):
         compare(before[:2], before[:2])
+
+
+def test_score_stream_has_its_own_bounded_budget_and_counts_toward_total():
+    row = {
+        "name": "parts",
+        "ms": {"solo": 45},
+        "bytes": 3300000,
+        "requests": 3,
+        "preBytes": 2300000,
+        "scoreBytes": 3000000,
+        "preScoreBytes": 2000000,
+        "voices": 3,
+        "duration": 26,
+        "scoreRequests": 1,
+    }
+    before = [{"settle": 2500, "results": [deepcopy(row)]} for _ in range(3)]
+    after = deepcopy(before)
+    assert not compare(before, after)
+    after[0]["results"][0]["duration"] = 3
+    assert "整谱传输超过" in compare(before, after)[0]
+    after[0]["results"][0]["scoreRequests"] = 2
+    with pytest.raises(ValueError, match="整谱传输"):
+        compare(before, after)
+    after = deepcopy(before)
+    for report in after:
+        report["results"][0].update(bytes=6500000, scoreBytes=6200000)
+    assert "播放传输量回退" in compare(before, after)[0]

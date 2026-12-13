@@ -148,6 +148,7 @@ window.createAstraWorkspace = ({
     const replay = action("重播片段", () => play(current));
     let current,
       cancelRefresh,
+      queuedScore,
       epoch = 0;
     let records = ctx.astra.jobs;
     let activeReview;
@@ -278,6 +279,8 @@ window.createAstraWorkspace = ({
     dock.hidden = true;
     let stopIndex;
     function reset() {
+      queuedScore?.cancel();
+      queuedScore = null;
       stopIndex?.();
       activeReview = null;
       stopIndex = null;
@@ -660,7 +663,9 @@ window.createAstraWorkspace = ({
       contents.append(line("正在读取听评…", "ear-note"));
       const saved = records.find((row) => row.id === id);
       if (saved?.mode === "parts" && saved.state === "succeeded") {
-        window.PartMixer.preload();
+        queuedScore = window.PartMixer.preload(
+          saved.instruments?.length ? base + "/jobs/" + encodeURIComponent(id) + "/parts/" : null
+        );
         // 页面首次打开时播放器还未挂载。用已知的选段位置提前准备原曲。
         if (saved.excerpt) prep.soon(player, () => {
           if (ticket === epoch) prepare(saved.excerpt);
@@ -740,6 +745,7 @@ window.createAstraWorkspace = ({
                   ),
                   phrase({ ...clip, section: "原声选段" }, null, false, {
                     ...r,
+                    queuedScore,
                     stemsUrl: base + "/jobs/" + encodeURIComponent(job.id) + "/parts/",
                     midiUrl: base + "/jobs/" + encodeURIComponent(job.id) + "/parts.mid",
                   }),
@@ -788,6 +794,7 @@ window.createAstraWorkspace = ({
             contents.append(receipt(job));
           }
         } catch (e) {
+          if (ticket === epoch) queuedScore?.cancel();
           if (ticket === epoch) stopIndex?.();
           if (ticket === epoch)
             contents.replaceChildren(

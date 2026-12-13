@@ -1243,6 +1243,16 @@ def test_local_separation_is_scoped_opt_in_and_never_calls_astra(
     assert sample.headers["x-separation"] == "demucs"
     assert sample.headers["cache-control"] == "private, no-store"
     assert sample.content.startswith(b"fLaC")
+    bundle = url.replace("0.wav", "buffer")
+    stream = client.get(bundle + "?voice=3", headers={"Accept": "audio/flac"})
+    assert stream.status_code == 200 and stream.headers["x-voice-count"] == "4"
+    assert stream.content[:2] == bytes([3, 0]) and stream.content[6:10] == b"fLaC"
+    assert client.get(bundle.replace(a, b)).status_code == 404
+    assert client.get(bundle.replace("/suite/", "/wrong/")).status_code == 404
+    assert client.get(bundle.replace(result["id"], "expired")).status_code == 404
+    assert client.get(bundle + "?voice=4").status_code == 404
+    assert client.get(bundle + "?voice=-1").status_code == 422
+    assert client.get(bundle + "?first=15").status_code == 422
     assert client.get(url.replace(a, b) + "?block=0").status_code == 404
     assert client.get(url + "?block=-1").status_code == 422
     assert client.get(url.replace(a, b)).status_code == 404
@@ -1252,6 +1262,7 @@ def test_local_separation_is_scoped_opt_in_and_never_calls_astra(
     track = Path(tracks[0].artifacts[0].local_path)
     track.write_bytes(b"changed test fixture")
     assert client.get(url).status_code == 404
+    assert client.get(bundle).status_code == 404
     assert client.post(endpoint, json=payload).status_code == 409
     assert len(calls) == 1
     assert not provider.calls
@@ -1341,6 +1352,16 @@ def test_parts_relisten_is_scoped_confirmed_and_reusable(
     assert head.headers["x-separation"] == "score"
     assert head.headers["content-type"] == "audio/flac"
     assert head.content.startswith(b"fLaC")
+    bundle = wav.replace("0.wav", "buffer")
+    stream = client.get(bundle + "?first=2")
+    assert stream.headers["x-separation"] == "score"
+    assert stream.content[:2] == bytes([0, 2]) and stream.content[6:10] == b"RIFF"
+    assert client.get(bundle + "?first=3").status_code == 416
+    assert client.get(bundle + "?first=-1").status_code == 422
+    assert client.get(bundle + "?voice=1").status_code == 404
+    assert client.get(bundle + "?voice=6").status_code == 422
+    assert client.get(bundle.replace("suite", "other")).status_code in (404, 422)
+    assert client.get(bundle.replace(task["id"], old["id"])).status_code == 404
     assert client.get(wav + "?block=0").content.startswith(b"RIFF")
     assert client.get(wav + "?block=14").status_code == 416
     assert client.get(wav + "?block=15").status_code == 422
@@ -1378,6 +1399,7 @@ def test_parts_relisten_is_scoped_confirmed_and_reusable(
     path = Path(tracks[0].artifacts[1].local_path)
     path.write_bytes(b"different recording")
     assert client.get(wav).status_code == 409
+    assert client.get(bundle).status_code == 409
     assert len(provider.calls) == before + 1
 
 

@@ -26,7 +26,7 @@ async (anchor) => {
           errors.push("意外的写入或跨域请求");
           return route.abort();
         }
-        if (/\/audio$|\.wav$|^\/listening-media\/[^/]+\/[^/]+$/.test(url.pathname))
+        if (/\/(?:audio|buffer)$|\.wav$|^\/listening-media\/[^/]+\/[^/]+$/.test(url.pathname))
           files.push(url.pathname);
         return route.continue();
       });

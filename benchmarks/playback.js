@@ -42,14 +42,15 @@ async (anchor) => {
       cdp.on("Network.requestWillBeSent", ({ requestId, request }) => {
         const url = new URL(request.url);
         const p = url.pathname;
-        if (/\/audio$|\.wav$|^\/listening-media\/[^/]+\/[^/]+$/.test(p))
-          requests.set(requestId, { bytes: 0 });
+        if (/\/(?:audio|buffer)$|\.wav$|^\/listening-media\/[^/]+\/[^/]+$/.test(p))
+          requests.set(requestId, { bytes: 0, score: p.endsWith("/buffer") });
       });
       cdp.on("Network.dataReceived", (e) => {
         const entry = requests.get(e.requestId);
         if (entry) entry.bytes += e.dataLength;
       });
-      const bytes = () => [...requests.values()].reduce((s, r) => s + r.bytes, 0);
+      const streams = () => [...requests.values()].filter((r) => r.score);
+      const bytes = (entries = requests.values()) => [...entries].reduce((s, r) => s + r.bytes, 0);
       await page.addInitScript(() => {
         let tick = 0, begun = 0, meter;
         // 原曲以 playing 事件计时，分谱在浏览器输出分析器首次有非零样本时计时。
@@ -92,6 +93,7 @@ async (anchor) => {
       await page.locator(ready).first().waitFor({ state: "visible" });
       await page.waitForTimeout(settle);
       const data = { name, preBytes: bytes(), ms: {} };
+      const preScoreBytes = bytes(streams());
       const playing = () => page.evaluate(() =>
         [...document.querySelectorAll("audio")].filter((a) => !a.paused).length);
       if (await playing()) throw Error("预取不应自动播放");
@@ -104,6 +106,13 @@ async (anchor) => {
       };
       await play(start, page);
       if (errors.length) throw Error(name + " " + errors.join(","));
+      if (streams().length) {
+        if (name !== "parts" || streams().length !== 1) throw Error("意外的整谱请求");
+        Object.assign(data, {
+          preScoreBytes, scoreBytes: bytes(streams()), scoreRequests: streams().length,
+          voices: parts.instruments.length, duration: parts.excerpt.end_s - parts.excerpt.start_s,
+        });
+      }
       results.push({ ...data, requests: requests.size, bytes: bytes() });
     } finally {
       await context.close();

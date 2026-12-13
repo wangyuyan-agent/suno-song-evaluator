@@ -103,7 +103,7 @@ async (anchor) => {
         const sum = (fn) => requests.filter(fn).reduce((n, x) => n + x.bytes, 0);
         const audio = requests.filter(
           (x) =>
-            /\/audio(?:\?|$)|\/listening-media\/|\/parts\/\d+\.wav|\/local-parts(?:\/|$)/.test(
+            /\/audio(?:\?|$)|\/listening-media\/|\/parts\/(?:\d+\.wav|buffer)|\/local-parts(?:\/|$)/.test(
               x.url
             ) && !x.url.endsWith("/waveform")
         );

@@ -130,8 +130,11 @@ ranges come from the measured differences and may cover different lyrics.
 Select a saved passage in **乐器分谱** to open it in the listening room.
 
 The standalone Tailnet service can [buffer audio ahead of playback](docs/deployment.md#remote-playback).
-It prepares short sections of the current recordings and parts. Opening a
-saved score may run separation on the server. This never starts a paid review.
+Opening an instrument score prepares all voices in that excerpt, including
+vocals. Start listening during buffering, or wait for **已就绪** to switch,
+mix, seek and loop without further requests for those tracks. The original
+recording streams separately. Preparing a saved score may run separation on
+the server. This never starts a paid review.
 
 **总谱** follows the recording using approximate pitches calculated locally.
 In **乐器分谱**, load matching MIDI or independent WAV stems in your browser
@@ -287,7 +290,7 @@ in process arguments or environment variables.
 The image downloads FFmpeg/ffprobe and libsndfile during build, then reproduces
 Python dependencies from `uv.lock`. Authentication is deliberately a single
 administrator account—there is no registration, RBAC, password recovery, MFA,
-brute-force rate limiting, or multi-tenant isolation in v0.5.1. The `/data`
+brute-force rate limiting, or multi-tenant isolation in v0.5.2. The `/data`
 volume persists SQLite state, intake media, upload retries, generated reports,
 and blind-review media.
 

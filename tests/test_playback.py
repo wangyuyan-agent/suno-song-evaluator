@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import sqlite3
+import struct
 import threading
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -90,6 +91,64 @@ def test_voice_blocks_preserve_samples_and_headers(accept, channels):
     with pytest.raises(HTTPException) as exc:
         playback.voice_response(request, raw, "score", 3)
     assert exc.value.status_code == 416
+
+
+@pytest.mark.parametrize("codec", ["flac", "wav"])
+@pytest.mark.parametrize(
+    ("voices", "channels", "tail"), [(1, 1, 1), (3, 2, 357), (6, 2, 0)]
+)
+def test_score_stream_is_time_ordered_lossless_and_complete(
+    codec, voices, channels, tail
+):
+    rate = playback.part_audio.RATE
+    step = playback.BLOCK_SECONDS * rate
+    frames = step * 2 + tail
+    source = np.random.default_rng(11).integers(
+        -30000, 30000, size=(voices, frames, channels), dtype=np.int16
+    )
+    tracks = []
+    for samples in source:
+        out = io.BytesIO()
+        sf.write(out, samples, rate, format="WAV", subtype="PCM_16")
+        tracks.append(out.getvalue())
+    stems = playback.part_audio.Stems(tuple(tracks), "demucs")
+    app = FastAPI()
+
+    @app.get("/buffer")
+    def serve(request: Request, first: int, voice: int):
+        return playback.score_stream(request, stems, first, voice)
+
+    with TestClient(app) as client:
+        response = client.get(
+            f"/buffer?first=1&voice={voices - 1}", headers={"Accept": "audio/" + codec}
+        )
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "private, no-store"
+        assert response.headers["vary"] == "Accept"
+        assert response.headers["content-type"] == "application/octet-stream"
+        assert response.headers["x-separation"] == "demucs"
+        assert response.headers["x-voice-codec"] == codec
+        assert int(response.headers["x-frame-count"]) == frames
+        assert int(response.headers["x-sample-rate"]) == rate
+        assert int(response.headers["x-voice-count"]) == voices
+        assert int(response.headers["x-block-seconds"]) == playback.BLOCK_SECONDS
+        stream = io.BytesIO(response.content)
+        blocks = (frames + step - 1) // step
+        for n in range(blocks * voices):
+            index, block, length = struct.unpack(">BBI", stream.read(6))
+            assert index == (voices - 1 + n) % voices
+            assert block == (1 + n // voices) % blocks
+            payload = stream.read(length)
+            assert len(payload) == length <= 512 * 1024
+            assert payload.startswith(b"fLaC" if codec == "flac" else b"RIFF")
+            decoded, hz = sf.read(io.BytesIO(payload), dtype="int16", always_2d=True)
+            assert hz == rate
+            np.testing.assert_array_equal(
+                decoded, source[index, block * step : (block + 1) * step]
+            )
+        assert stream.read() == b""
+        assert client.get(f"/buffer?first={blocks}&voice=0").status_code == 416
+        assert client.get(f"/buffer?first=0&voice={voices}").status_code == 404
 
 
 @pytest.mark.parametrize("n", ["0", "-1", "7", "all"])

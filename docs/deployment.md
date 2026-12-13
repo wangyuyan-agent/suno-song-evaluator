@@ -18,13 +18,13 @@ For a private tailnet deployment, `compose.tailscale.yaml` instead publishes the
 app only on host loopback, disables Caddy by profile, and relies on Tailscale
 Serve for tailnet-only HTTPS. Application Basic Auth remains enabled.
 
-Version 0.5.1 also provides standalone `compose.tailnet.yaml` for trusted-device
+Version 0.5.2 also provides standalone `compose.tailnet.yaml` for trusted-device
 access without a Web password. It must not be combined with the base Compose
 file. See the passwordless procedure below; the default remote mode is unchanged.
 
 ## Account model
 
-Version 0.5.1 supports one trusted administrator account. It does not provide
+Version 0.5.2 supports one trusted administrator account. It does not provide
 registration, password recovery, per-project roles, multi-tenant isolation, or
 an audit log. Do not expose one deployment to mutually untrusted users. For
 teams, put an identity-aware proxy in front and keep the application Basic Auth
@@ -106,7 +106,7 @@ and preserves data in an explicit named volume:
 
 ```bash
 sudo ./deploy/prepare-linux.sh
-docker build --tag suno-song-evaluator:0.5.1 .
+docker build --tag suno-song-evaluator:0.5.2 .
 docker volume create song-eval-docker-run-data
 
 docker run --detach --name song-eval-docker-run \
@@ -118,7 +118,7 @@ docker run --detach --name song-eval-docker-run \
   --mount type=volume,source=song-eval-docker-run-data,target=/data \
   --mount type=bind,source="$(pwd)/audio",target=/library,readonly \
   --mount type=bind,source="$(pwd)/secrets/admin_password.txt",target=/run/secrets/song_eval_admin_password,readonly \
-  suno-song-evaluator:0.5.1 serve \
+  suno-song-evaluator:0.5.2 serve \
   --db /data/song-eval.sqlite \
   --host 0.0.0.0 --port 8765 --allow-remote \
   --allowed-host localhost \
@@ -346,7 +346,7 @@ docker run --rm -i --network none --read-only --cpus 2 \
   --tmpfs /tmp:rw,noexec,nosuid,size=48m \
   --mount "type=bind,source=$model,target=/models/song.onnx,readonly" \
   -e TMPDIR=/data -e OPENBLAS_NUM_THREADS=1 -e SONG_EVAL_DEMUCS_MODEL=/models/song.onnx \
-  --entrypoint /app/.venv/bin/python suno-song-evaluator:0.5.1-onnx \
+  --entrypoint /app/.venv/bin/python suno-song-evaluator:0.5.2-onnx \
   -I - --seconds 30 < benchmarks/verify_onnx_service.py
 ```
 
@@ -376,20 +376,33 @@ in the app container environment to `1` to opt in or `0` to opt out. Background
 tabs, data saver and reported 2G connections skip speculative reads. Normal
 playback still works. Browser storage retains no application-managed audio cache.
 
-A player may fetch the current recording, up to two neighbors on the overview,
-both samples in the current blind comparison, or the opening block of up to
-three visible parts. The original cue and first voice get a head start.
-Only after the first block arrives can the first voice or a focused part
-prepare its next block. Focusing either blind sample allows the browser
-to buffer that short sample (up to 12 seconds).
+A player may fetch the current recording, up to two neighbors on the overview
+or both samples in the current blind comparison. Focusing either blind sample
+allows the browser to buffer that short sample (up to 12 seconds).
 Only a playback gesture starts sound. Preparing a saved part can run local
 separation on the server. It never submits a new listening job or contacts Suno.
 
 The blind player can request lossless FLAC from the calibrated PCM16 sample.
 Source tracks, complete WAV downloads and score exports are unchanged. The
 server bounds the in-memory blind sample cache to 8 MiB and the separated
-track cache to 48 MiB. With stereo mixes, browser playback uses synchronized
-two-second blocks. It falls back to WAV when Web Audio cannot decode FLAC.
+track cache to 48 MiB.
+
+Opening a saved or locally separated score requests **all voices in that
+excerpt** in one stream. Two-second lossless blocks arrive in playback order,
+starting near the cursor. FLAC decoding can fall back to WAV. The progress
+indicator counts decoded blocks. **已就绪** means every voice is available in
+page memory. The player can now change solos, add and remove instruments,
+adjust levels, seek and loop without fetching more stem audio. Leave the
+score to release the buffers. Returning to the original recording uses its
+own media player and may still need the network.
+
+Preparing all parts uses more bandwidth than listening to just one opening
+note. One score holds at most six 30-second tracks (about 22 MiB of stereo
+PCM16 before compression, 44 MiB of decoded samples at 32 kHz, plus transient
+decoding overhead). Older browsers and interrupted streams can still play on
+demand. **重试缓冲** restarts an interrupted transfer. Imported MIDI and WAV
+files continue to use the local player. No audio is placed in persistent
+browser storage by the application.
 
 Optionally set `SONG_EVAL_WARM_PARTS` to a number from 1 through 6 to render
 the most recent saved scores sequentially on startup. The default is off.

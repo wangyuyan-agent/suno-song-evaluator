@@ -36,9 +36,52 @@
   }
 
   class PartMixer {
-    static preload() {
-      // 读取已存乐谱的同时取渲染代码。首次点播时仍有独立的错误处理。
-      if (window.AudioPrep?.enabled() && !window.PartRenderer) loadRenderer().catch(() => {});
+    static get streaming() {
+      return !!(window.OfflineAudioContext || window.webkitOfflineAudioContext) &&
+        typeof ReadableStream !== "undefined";
+    }
+    static stream(url, flac, controller) {
+      return fetch(url, {
+        signal: controller.signal, cache: "no-store", credentials: "same-origin",
+        priority: "high", headers: { Accept: flac ? "audio/flac" : "audio/wav" },
+      });
+    }
+    static preload(stemsUrl) {
+      if (!window.AudioPrep?.enabled()) return;
+      if (!window.PartRenderer) loadRenderer().catch(() => {});
+      if (!stemsUrl || !this.streaming) return;
+      // 已存分谱的路径由项目和任务唯一确定。与谱面并行取流，只有相同起点的谱可接管。
+      const controller = new AbortController();
+      const url = stemsUrl + "buffer?first=0&voice=0";
+      const flac = !!document.createElement("audio").canPlayType("audio/flac");
+      const response = this.stream(url, flac, controller).catch(() => null);
+      let pending = true;
+      const change = () => { if (!window.AudioPrep.enabled()) cancel(); };
+      const release = () => {
+        pending = false;
+        clearTimeout(timer);
+        document.removeEventListener("visibilitychange", change);
+        navigator.connection?.removeEventListener?.("change", change);
+        window.removeEventListener("pagehide", cancel);
+      };
+      const cancel = () => {
+        if (!pending) return;
+        release();
+        controller.abort();
+      };
+      const timer = setTimeout(cancel, 15000);
+      document.addEventListener("visibilitychange", change);
+      navigator.connection?.addEventListener?.("change", change);
+      window.addEventListener("pagehide", cancel);
+      return {
+        cancel,
+        claim(path, codec) {
+          if (!pending) return;
+          if (path !== url || flac !== codec) return cancel();
+          release();
+          return { response, controller };
+        },
+      };
     }
     static prepare() {
       // 从已存乐句的乐器名直接进入时，用户手势早于读取乐谱的异步请求。
@@ -94,6 +137,25 @@
         // 预取失败不阻塞试听。用户点击时按常规路径重试并显示具体错误。
       }
     }
+    async prebuffer(data, span, first, voice, report, retry = false) {
+      const revision = this.revision;
+      try {
+        await loadRenderer();
+        if (revision !== this.revision || !window.AudioPrep.enabled()) return;
+        this.renderer ??= new window.PartRenderer(null, this);
+        await this.renderer.preload(data, span, first, voice, report, retry);
+      } catch {
+        if (revision === this.revision) report("error", 0);
+      }
+    }
+    cancelBuffer() {
+      if (this.running) return;
+      this.revision++;
+      if (this.renderer?.score?.state === "loading") {
+        this.renderer.score.close();
+        this.renderer.score = null;
+      }
+    }
     async start(data, indices, span, from, loop) {
       this.halt();
       if (owner && owner !== this) owner.interrupt();
@@ -139,7 +201,7 @@
         if (this.job !== job) return;
         clearTimeout(job.hint);
         this.message("");
-        job.at = ctx.currentTime + 0.022;
+        job.at = ctx.currentTime + (this.renderer.score?.state === "ready" ? 0.012 : 0.022);
         indices.forEach((id, k) => this.renderer.attach(job, id, from, 0, buffers[k]));
         this.progress(from);
         if (!loop) this.finish(job);
@@ -322,6 +384,11 @@ window.createPartControls = ({
   const levelBody = node("div", "part-faders");
   levels.append(node("summary", "", "声部音量"), levelBody);
   const source = node("span", "part-source");
+  const buffering = node("span", "part-buffer");
+  const bufferLabel = node("span", "part-buffer-label");
+  const retryBuffer = control("part-action", "重试缓冲", () => ensureBuffer(true));
+  buffering.append(bufferLabel, retryBuffer);
+  buffering.hidden = true;
   const tools = node("div", "part-tools");
   const reasons = node("details", "part-reasons");
   const summary = node("summary", "", "听辨依据");
@@ -387,7 +454,7 @@ window.createPartControls = ({
   regroup.title = "用本机模型重新分组，试听未记入这份分谱的声部。保留已存分谱。";
   regroup.setAttribute("aria-haspopup", "dialog");
   tools.append(source, reasons, regroup, save, settingsPanel);
-  rail.append(tabs, tools, choices);
+  rail.append(tabs, buffering, tools, choices);
   area.append(rail, feedback, notice);
   let split = false,
     combine = false,
@@ -449,6 +516,7 @@ window.createPartControls = ({
         },
         message,
         release() {
+          if (!mixer.renderer?.score) buffering.hidden = true;
           if (!selected.size) return;
           selected.clear();
           levels.open = false;
@@ -460,6 +528,71 @@ window.createPartControls = ({
     return mixer;
   }
   const cursor = () => mixer?.time ?? getCursor();
+  const prep = window.AudioPrep;
+  const canStream = window.PartMixer.streaming;
+  function showBuffer(state, percent) {
+    const count = active().parts.length;
+    buffering.hidden = !split;
+    buffering.dataset.state = state;
+    buffering.style.setProperty("--loaded", percent + "%");
+    retryBuffer.hidden = state !== "error";
+    // 只播报最终结果，避免辅助阅读器逐块打断音乐。
+    bufferLabel.setAttribute("aria-live", state === "loading" ? "off" : "polite");
+    bufferLabel.textContent = state === "ready"
+      ? count + " 轨已就绪"
+      : state === "loading" ? "缓冲 " + percent + "%" : "按需播放";
+    buffering.title = state === "ready"
+      ? "本段所有声部均已缓冲，可直接切换、合听或循环"
+      : state === "loading" ? "正在准备本段的全部声部，可先点选试听"
+      : state === "error" ? "整段缓冲中断，仍可点选试听"
+      : "当前网络或浏览器下，点选时载入声部";
+  }
+  function ensureBuffer(retry = false) {
+    const data = active();
+    if (!split || !prep?.block || !data?.stemsUrl || !data.parts.length) {
+      buffering.hidden = true;
+      if (!split) mixer?.cancelBuffer();
+      return;
+    }
+    const score = mixer?.renderer?.score;
+    if (score?.state === "ready") return showBuffer("ready", 100);
+    if (!canStream || !prep.enabled()) {
+      if (!mixer?.running) mixer?.cancelBuffer();
+      showBuffer("idle", 0);
+      return;
+    }
+    if (score?.state === "loading")
+      return showBuffer("loading", Math.floor(100 * score.received / (score.total * score.count)));
+    if (score?.state === "error" && !retry) return showBuffer("error", 0);
+    const span = getSpan();
+    const voice = selected.values().next().value ?? settings.initialVoice ?? 0;
+    const part = data.parts[voice] || data.parts[0];
+    const entry = part.entry_s ?? part.notes?.[0]?.start_s ?? span.start_s;
+    let t = cursor();
+    if (t >= span.end_s - 0.035 || t < span.start_s) t = span.start_s;
+    if ((selected.size || settings.initialVoice != null) &&
+        !combine && !mixer?.running && entry > t + 0.5) t = Math.max(span.start_s, entry - 0.18);
+    const first = Math.floor((t - span.start_s + 1e-6) / prep.block);
+    showBuffer("loading", 0);
+    player().prebuffer(data, span, first, data.parts.indexOf(part), (state, percent) => {
+      if (data === active() && host.isConnected) showBuffer(state, percent);
+    }, retry);
+  }
+  function connectionChanged() {
+    if (split && host.isConnected) ensureBuffer();
+  }
+  function releaseBuffer() {
+    if (mixer?.renderer?.score) {
+      mixer.reset();
+      buffering.hidden = true;
+    }
+  }
+  if (prep?.block) {
+    document.addEventListener("visibilitychange", connectionChanged);
+    navigator.connection?.addEventListener?.("change", connectionChanged);
+    window.addEventListener("pagehide", releaseBuffer);
+    window.addEventListener("pageshow", connectionChanged);
+  }
   function play(t = getCursor(), loop = getLoop()) {
     if (!selected.size) return;
     const span = getSpan();
@@ -514,7 +647,8 @@ window.createPartControls = ({
     } else {
       if (t >= span.end_s - 0.035 || t < span.start_s) t = span.start_s;
       const tracks = indices.map((i) => active().parts[i]);
-      if (tracks.every((p) => p.entry_s != null || (p.fileIndex == null && p.notes.length))) {
+      // 播放中换轨要保持同一时间点。只在首次独听或暂停后定位到乐器入口。
+      if (!mixer?.running && tracks.every((p) => p.entry_s != null || (p.fileIndex == null && p.notes.length))) {
         const first = Math.min(...tracks.map((p) => p.entry_s ?? p.notes[0].start_s));
         const solo = !combine && tracks.length === 1;
         const passed =
@@ -526,6 +660,7 @@ window.createPartControls = ({
           t = Math.max(span.start_s, first - 0.18);
       }
       if (resume) {
+        if (!mixer?.renderer?.score) ensureBuffer();
         if (!mixer?.switchVoices(indices, t)) play(t);
       } else progress(t);
     }
@@ -626,8 +761,7 @@ window.createPartControls = ({
     all.forEach((part, index) => {
       const item = option(String(index), part.name, () => select(index));
       item.dataset.index = index;
-      const prep = window.AudioPrep;
-      if (prep?.block && data.stemsUrl && split) {
+      if (!canStream && prep?.block && data.stemsUrl && split) {
         const warm = (next = false) => {
           if (active() !== data || !split) return;
           const { start_s, end_s } = getSpan();
@@ -639,12 +773,8 @@ window.createPartControls = ({
           const more = next && start_s + (block + 1) * prep.block < end_s - 1e-6;
           player().prime(data, index, block, more);
         };
-        // 先给原曲定位和第一声部留出带宽。首选声部和指向的乐器多备一块。
+        // 旧浏览器保留指向时预读，不创建额外播放上下文。
         prep.intent(item, () => warm(true));
-        if (index < 3 && !selected.size && settings.initialVoice == null)
-          prep.soon(item, () => {
-            if (!selected.size && settings.audio.paused) warm(index === 0);
-          }, 110 + index * 580);
       }
       item.dataset.voice = index % 6;
       const category =
@@ -699,6 +829,7 @@ window.createPartControls = ({
     choices.hidden = !count;
     choices.replaceChildren();
     if (count) instrumentList(data);
+    ensureBuffer();
     source.textContent = data ? (local ? "本地分轨" : "混音听辨") : "";
     updateSource();
     source.hidden = !data;
@@ -936,6 +1067,12 @@ window.createPartControls = ({
     pause: () => mixer?.pause(),
     dispose() {
       ++revision;
+      if (prep?.block) {
+        document.removeEventListener("visibilitychange", connectionChanged);
+        navigator.connection?.removeEventListener?.("change", connectionChanged);
+        window.removeEventListener("pagehide", releaseBuffer);
+        window.removeEventListener("pageshow", connectionChanged);
+      }
       stopImport();
       resetAudio();
     },

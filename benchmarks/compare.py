@@ -66,7 +66,28 @@ def compare_playback(before: list[dict], after: list[dict]) -> list[str]:
             print(f"{name}.{action} {a:,.1f} → {b:,.1f} ms")
             if b > max(a * 1.35, a + 45):
                 errors.append(f"{name}.{action} 起播变慢")
-        if max(r["preBytes"] for r in new) > 1536 * 1024:
+        # 进入分谱时一次性准备当前乐句，单独限制轨数、时长和传输量。
+        # 其他媒体仍适用原有上限，总流量对比始终计入整谱。
+        for row in new:
+            if "scoreBytes" not in row:
+                continue
+            if not (
+                name == "parts"
+                and row["scoreRequests"] == 1
+                and 1 <= row["voices"] <= 6
+                and 0.5 <= row["duration"] <= 30.000001
+                and 0 <= row["preScoreBytes"] <= row["preBytes"]
+                and row["preScoreBytes"] <= row["scoreBytes"] <= row["bytes"]
+                and row["preBytes"] - row["preScoreBytes"]
+                <= row["bytes"] - row["scoreBytes"]
+            ):
+                raise ValueError("整谱传输记录错误")
+            # 32 kHz 立体声 PCM16，另留容器、块头和采样边界余量。
+            limit = row["voices"] * (row["duration"] * 128000 + 32768)
+            if row["scoreBytes"] > limit:
+                errors.append("整谱传输超过当前乐句的无损音频预算")
+                break
+        if max(r["preBytes"] - r.get("preScoreBytes", 0) for r in new) > 1536 * 1024:
             errors.append(f"{name} 预读超过 1.5 MiB")
         a = median(r["bytes"] for r in old)
         b = median(r["bytes"] for r in new)

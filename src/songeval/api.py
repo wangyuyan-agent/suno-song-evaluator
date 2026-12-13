@@ -2046,6 +2046,23 @@ def create_app(
             raise HTTPException(422, "这段没有清晰的声部，请换一段有音乐的位置。")
         return private_json(request, result)
 
+    def temporary_stems(
+        project_id: str, artifact_id: str, token: str, index: int = 0
+    ) -> part_audio.Stems:
+        artifact, path = artifact_source(project_id, artifact_id)
+        try:
+            stems = part_audio.local_stems(
+                (project_id, artifact_id),
+                path,
+                artifact.file_sha256 or "",
+                token,
+            )
+        except OSError:
+            stems = None
+        if not stems or not 0 <= index < len(stems.tracks):
+            raise HTTPException(404, "临时声部已释放，请关闭后重新分离。")
+        return stems
+
     @app.get(
         "/projects/{project_id}/artifacts/{artifact_id}/local-parts/{token}/{index}.wav"
     )
@@ -2057,22 +2074,26 @@ def create_app(
         request: Request,
         block: Annotated[int | None, Query(ge=0, lt=playback.MAX_BLOCKS)] = None,
     ) -> Response:
-        artifact, path = artifact_source(project_id, artifact_id)
-        try:
-            track = part_audio.local_clip(
-                (project_id, artifact_id),
-                path,
-                artifact.file_sha256 or "",
-                token,
-                index,
-            )
-        except OSError:
-            track = None
-        if track is None:
-            raise HTTPException(404, "临时声部已释放，请关闭后重新分离。")
-        return playback.voice_response(request, track, "demucs", block)
+        stems = temporary_stems(project_id, artifact_id, token, index)
+        return playback.voice_response(
+            request, stems.tracks[index], stems.method, block
+        )
 
-    def saved_track(project_id: str, job_id: str, index: int) -> tuple[bytes, str]:
+    @app.get(
+        "/projects/{project_id}/artifacts/{artifact_id}/local-parts/{token}/buffer"
+    )
+    def local_buffer(
+        project_id: str,
+        artifact_id: str,
+        token: str,
+        request: Request,
+        first: Annotated[int, Query(ge=0, lt=playback.MAX_BLOCKS)] = 0,
+        voice: Annotated[int, Query(ge=0, lt=6)] = 0,
+    ) -> Response:
+        stems = temporary_stems(project_id, artifact_id, token, voice)
+        return playback.score_stream(request, stems, first, voice)
+
+    def saved_stems(project_id: str, job_id: str, index: int) -> part_audio.Stems:
         job = studio.get(project_id, job_id)
         result = job.get("result") or {}
         if (
@@ -2086,7 +2107,7 @@ def create_app(
         # 只使用该项目已保存的选段。即使命中缓存，原音频也必须仍在受信目录内。
         path = artifact_path(project_id, result["excerpts"][0]["artifact_id"])
         try:
-            return part_audio.part_clip(path, result, index)
+            return part_audio.part_stems(path, result)
         except part_audio.SourceChanged as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
         except (OSError, RuntimeError, ValueError, KeyError) as error:
@@ -2094,6 +2115,21 @@ def create_app(
                 status_code=422,
                 detail="暂时无法分离该段原声。请核对录音或导入独立 WAV。",
             ) from error
+
+    def saved_track(project_id: str, job_id: str, index: int) -> tuple[bytes, str]:
+        stems = saved_stems(project_id, job_id, index)
+        return stems.tracks[index], stems.method
+
+    @app.get("/projects/{project_id}/astra/jobs/{job_id}/parts/buffer")
+    def saved_buffer(
+        project_id: str,
+        job_id: str,
+        request: Request,
+        first: Annotated[int, Query(ge=0, lt=playback.MAX_BLOCKS)] = 0,
+        voice: Annotated[int, Query(ge=0, lt=6)] = 0,
+    ) -> Response:
+        stems = saved_stems(project_id, job_id, voice)
+        return playback.score_stream(request, stems, first, voice)
 
     @app.get("/projects/{project_id}/astra/jobs/{job_id}/parts/{index}.wav")
     def separated_audio(

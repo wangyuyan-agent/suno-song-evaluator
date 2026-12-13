@@ -25,7 +25,7 @@ async (anchor) => {
     const req = route.request(),
       url = req.url();
     if (url.startsWith(here.origin + "/") && req.method() === "GET") {
-      if (/\/audio$|\.wav$/.test(new URL(url).pathname)) audio.push(url);
+      if (/\/(?:audio|buffer)$|\.wav$/.test(new URL(url).pathname)) audio.push(url);
       return route.continue();
     }
     if (
@@ -63,9 +63,32 @@ async (anchor) => {
         links.set(clip, links.get(bytes));
         return clip;
       };
+      // 多路流不经过 Response.arrayBuffer。按实际解码后的对象身份识别轨道，
+      // 包括正在边收边播的块以及合并后的整轨，不从当前按钮反推结果。
+      let renderer;
+      Object.defineProperty(window, "PartRenderer", {
+        configurable: true,
+        set(Renderer) {
+          const schedule = Renderer.prototype.schedule;
+          Renderer.prototype.schedule = function (...args) {
+            renderer = this;
+            return schedule.apply(this, args);
+          };
+          Object.defineProperty(window, "PartRenderer", { value: Renderer, configurable: true });
+        },
+      });
       AudioBufferSourceNode.prototype.start = function (when, offset, ...more) {
+        const score = renderer?.score;
+        if (score) {
+          for (let i = 0; i < score.count; i++) {
+            const k = score.tracks[i] === this.buffer ? 0 : score.chunks[i]?.indexOf(this.buffer);
+            if (k >= 0) links.set(this.buffer, {
+              id: score.data.stemsUrl + i + ".wav", block: k * score.step,
+            });
+          }
+        }
         const { id, block } = links.get(this.buffer) || { id: "?", block: 0 };
-        live.set(this, { id, time: when - offset - block, when, until: when + more[0] });
+        live.set(this, { id, time: when - offset - block, when, until: when + (more[0] ?? Infinity) });
         this.addEventListener("ended", () => live.delete(this));
         return start.call(this, when, offset, ...more);
       };

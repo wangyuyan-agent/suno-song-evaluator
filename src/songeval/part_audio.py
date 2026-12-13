@@ -303,7 +303,7 @@ def _encode_tracks(waves: list[np.ndarray]) -> tuple[bytes, ...]:
     return tuple(tracks)
 
 
-def part_clip(path: Path, result: dict, index: int) -> tuple[bytes, str]:
+def part_stems(path: Path, result: dict) -> Stems:
     """按源文件、时间段和谱面复用同一次分离，各次请求仍单独核对播放权限。"""
     span = result["excerpts"][0]
     start, end = span["start_s"], span["end_s"]
@@ -311,7 +311,7 @@ def part_clip(path: Path, result: dict, index: int) -> tuple[bytes, str]:
     if not (
         0 <= start < end
         and 0.5 <= end - start <= MAX_SECONDS + 1e-6
-        and 0 <= index < len(parts) <= 6
+        and 1 <= len(parts) <= 6
     ):
         raise ValueError("乐句或声部不可用")
     version = FileVersion.read(path)
@@ -323,7 +323,13 @@ def part_clip(path: Path, result: dict, index: int) -> tuple[bytes, str]:
         with _render_lock:
             return _render(version, result, span, digest, model)
 
-    playback = _cache.get(key, compute)
+    return _cache.get(key, compute)
+
+
+def part_clip(path: Path, result: dict, index: int) -> tuple[bytes, str]:
+    if not 0 <= index < len(result["parts"]):
+        raise ValueError("乐句或声部不可用")
+    playback = part_stems(path, result)
     return playback.tracks[index], playback.method
 
 
@@ -414,12 +420,9 @@ def prepare_local(
     return {"id": token, "parts": stems.parts, "method": stems.method}
 
 
-def local_clip(
-    scope: tuple[str, str], path: Path, digest: str, token: str, index: int
-) -> bytes | None:
+def local_stems(
+    scope: tuple[str, str], path: Path, digest: str, token: str
+) -> Stems | None:
     # 每次回听检查项目、版本和模型。链接过期时只允许重新点选，不在 GET 中重新推理。
     key = (scope, FileVersion.read(path), digest, _model_version(), token)
-    stems = _cache.get_if_ready(key)
-    if not stems or not 0 <= index < len(stems.tracks):
-        return None
-    return stems.tracks[index]
+    return _cache.get_if_ready(key)

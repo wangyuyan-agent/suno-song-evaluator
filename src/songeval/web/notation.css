@@ -454,6 +454,36 @@ phrase-score:fullscreen .phrase-help {
   border: 1px solid #d5e0d0;
   border-radius: 9px;
 }
+.part-buffer {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 86px;
+  font-size: 12px;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.part-buffer::before {
+  content: "";
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: conic-gradient(currentColor var(--loaded), #ceddca 0);
+  mask: radial-gradient(circle, transparent 4px, #000 4.8px);
+}
+.part-buffer[data-state="ready"]::before {
+  content: "✓";
+  background: #d7ead4;
+  mask: none;
+  text-align: center;
+  font: 650 11px/14px system-ui, sans-serif;
+}
+.part-buffer .part-action {
+  padding-inline: 3px;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
 .part-file-button,
 .part-tab,
 .part-choice,
@@ -831,6 +861,12 @@ phrase-score:fullscreen > * {
   }
   .part-controls {
     gap: 4px 9px;
+  }
+  .part-buffer {
+    margin-left: auto;
+    justify-content: flex-end;
+    font-size: 11px;
+    min-width: 76px;
   }
   .part-tools {
     gap: 10px;
