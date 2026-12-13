@@ -3,16 +3,24 @@
 [![CI](https://github.com/wangyuyan-agent/suno-song-evaluator/actions/workflows/ci.yml/badge.svg)](https://github.com/wangyuyan-agent/suno-song-evaluator/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-An evidence-first local tool for comparing Suno song candidates. It keeps
-creative requirements, generation lineage, objective audio evidence, blind
-listening, and release decisions separate.
+A local workspace for choosing among Suno song candidates. The optional
+[GPT-6.3 Astra listening room](docs/astra.md) can hear each recording before
+seeing the brief, listen again against the lyrics and a reference, and explain
+a choice with replayable excerpts. It can reject the entire batch, abstain or
+suggest a focused revision. You can replay a phrase from the notes on a
+synchronized staff and copy a version-specific composition plan into Suno.
+No prior human review is required.
 
-The tool does **not** calculate a total score, infer hidden Suno sliders, claim
-that an LLM heard audio, generate music, publish songs, or perform external
-post-production.
+Local measurements, model opinions, human blind listening and release decisions
+have separate records. There is no aggregate score. The tool does not infer
+hidden Suno settings, generate music, publish songs or modify the originals.
 
 ## Current scope
 
+- native audio reviews through the OpenAI Responses API, with an explicit
+  scope preview, budget checks, cancellation and reuse of verified steps;
+- matched reference passages, excerpt questions, reversed-order comparisons,
+  a revision workflow and separate Markdown listening notes;
 - immutable, versioned Briefs and raw platform payloads;
 - Source → GenerationEvent → Take → ReleaseArtifact data model;
 - typed Artifact DAG with deterministic Crop verification;
@@ -61,14 +69,20 @@ as M4A. On macOS, install them with `brew install ffmpeg`.
 
 ```bash
 uv sync --extra dev
-uv run ruff format --check src tests
-uv run ruff check src tests
+uv run ruff format --check src tests benchmarks
+uv run ruff check src tests benchmarks
 uv run pytest
+node --test tests/stems.test.cjs
 uv run song-eval --help
 ```
 
-No API key is required for analysis. Optional LLM narration reads only the
-structured evidence packet and can target any OpenAI-compatible endpoint.
+See the [local performance report](docs/performance.md) for measured first
+and repeat requests, browser traffic, media storage, and regression checks.
+The benchmarks work on a temporary database copy and keep recordings local.
+
+Local analysis and manual review work without an API key. The optional
+text-only narrator reads a structured evidence packet. Native audio listening
+uses a separate, dedicated key and the fixed OpenAI Responses endpoint.
 
 ## Web workflow: upload or paste a Suno link
 
@@ -86,9 +100,62 @@ Open <http://127.0.0.1:8765/>. The first screen supports three explicit paths:
 
 The browser shows queued/running/completed/failed state and supports cancel,
 retry, and bounded cleanup. It never signs in to Suno, uploads to Suno, generates
-music, publishes, or spends credits. Uploaded bytes travel only between the
-browser and this server; source audio is cached byte-for-byte and never
-post-processed.
+music, publishes, or spends Suno credits. Intake keeps the original recording
+byte-for-byte on your private service. A separate, confirmed Astra request
+sends selected listening copies and the previewed material to OpenAI and can
+incur API charges.
+
+## GPT-6.3 Astra listening room
+
+Use a private, single-line key file outside the checkout. On macOS or Linux,
+start the service with the path and an optional cumulative reservation cap.
+
+```bash
+export SONG_EVAL_ASTRA_API_KEY_FILE="$HOME/.config/suno-song-evaluator/astra_api_key"
+export SONG_EVAL_ASTRA_LIMIT_USD=10
+uv run song-eval serve --db runtime/song-eval.sqlite
+```
+
+Open a project after local analysis, choose **Astra 听评**, select candidates
+and optionally a reference, then review the material and budget before sending.
+The optional **Suno 作曲方案** step targets standard Suno v6. It uses listening
+notes to suggest melodic changes, section prompts, copyable Styles, Advanced
+settings and one A/B change per actionable version. A supplemental plan for
+an old review sends text only. Earlier v6-mini results retain their labels.
+
+In **项目总览**, choose a take to follow its score. Turn on **切换时跟随进度**
+to move between versions by relative position. In **听听差异**, the two time
+ranges come from the measured differences and may cover different lyrics.
+Select a saved passage in **乐器分谱** to open it in the listening room.
+
+**总谱** follows the recording using approximate pitches calculated locally.
+In **乐器分谱**, load matching MIDI or independent WAV stems in your browser
+to view separate staves. Neither action calls a model or affects the verdict.
+For a mix, you can separately preview and confirm a 0.5–30 second excerpt
+for Astra to assign measured notes to likely voices and instruments. These
+estimates can be exported as MIDI, including a selection of several parts.
+
+Choose an instrument or singer to hear that part and follow its staff.
+Use **组合** to mix several parts, **声部音量** to adjust their levels,
+**只听伴奏** to select the listed instruments, or **原曲** to return to the recording.
+Independent WAV stems play directly in the browser. MIDI uses synthesized sounds.
+For a mix, the local service uses the saved score to estimate short parts.
+The [optional offline Demucs engine](docs/astra.md#本机分离引擎) can separate
+vocals, guitar, bass, drums, piano and other sounds first. Overlapping parts
+can bleed into each other. Replaying a saved score makes no external requests.
+With the engine enabled, use **总览 → 乐器分谱 → 本机分离** to hear a
+new excerpt without an Astra review. Long recordings open at the cursor
+in 20-second sections. The listening room's full-song player uses the same
+cursor. Named review, references and comparison excerpts also offer parts
+without revealing recording identities in blind trials. Closing the local
+score stops playback. For a server, see [ONNX in Compose](docs/deployment.md#optional-onnx-separation).
+An uncertain string part stays labeled by playing technique until the
+instrument can be identified.
+
+For a local CLI preview, run `song-eval astra PROJECT --db runtime/song-eval.sqlite`.
+Append `--suno-plan` to include the composition step in that preview.
+See the [Chinese workflow guide](docs/astra.md) for consent, prompt scope,
+limits, follow-ups, cost tracking and how to compare an edit with the original.
 
 ## CLI workflow: no hand-written manifest
 
@@ -126,6 +193,14 @@ administrator account. Artifact and reference paths must resolve inside the
 review-media cache, the default `song-eval-media` library, or an explicit
 `--library-root`; symlink escapes are rejected. Evidence export redacts
 filesystem paths while preserving hashes, provenance, and measured metadata.
+
+In **盲听**, A and B identify clips within the current comparison. The app
+matches loudness for the candidate clips and swaps sides for a second listen.
+Choose **平手** when the music is the same, only the volume differs, or you
+have no preference. Choose **无法判断** when the excerpts do not line up well
+enough to compare. When calibration is enabled, both same-recording checks
+must be ties before the round contributes to review. New rounds are shuffled
+once. Refreshing the same tab preserves the order and its draft responses.
 
 `blind-session RUN_ID` remains available for a CLI-first workflow. It exports a
 complete offline package to `--output-dir` while persisting the database-backed
@@ -207,7 +282,7 @@ in process arguments or environment variables.
 The image downloads FFmpeg/ffprobe and libsndfile during build, then reproduces
 Python dependencies from `uv.lock`. Authentication is deliberately a single
 administrator account—there is no registration, RBAC, password recovery, MFA,
-brute-force rate limiting, or multi-tenant isolation in v0.4.0. The `/data`
+brute-force rate limiting, or multi-tenant isolation in v0.5.0. The `/data`
 volume persists SQLite state, intake media, upload retries, generated reports,
 and blind-review media.
 
@@ -230,7 +305,7 @@ time. It does not download an ASR model at startup. Optional MLX Whisper is
 Apple-Silicon-only; Linux deployments can ingest existing Whisper-compatible
 JSON instead.
 
-## LLM integration
+## Text-only narration
 
 Deterministic evidence narration is always available without a network or API
 key. An optional OpenAI-compatible endpoint can be configured with
@@ -243,7 +318,7 @@ For Compose, use the secret-file overlay:
 docker compose -f compose.yaml -f compose.llm.yaml up --build -d
 ```
 
-Only the structured evidence packet is sent. The configured key can be used
+This narrator sends only the structured evidence packet. The configured key can be used
 only with the server-configured base URL; callers cannot redirect it. The LLM
 does not receive raw audio, cannot claim it listened, cannot create
 measurements, and cannot overwrite the deterministic recommendation.
@@ -345,7 +420,7 @@ Distinctiveness stays descriptive because “more different” is not inherently
 better. Cross-Brief comparison requires both `compliance_as_generated` and
 `compliance_vs_target`.
 
-## LLM boundary
+## Narration boundary
 
 The deterministic report needs no model. Optional OpenAI-compatible narration
 receives only a structured evidence packet. Configure it through the HTTP API

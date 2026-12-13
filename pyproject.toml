@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "suno-song-evaluator"
-version = "0.4.0"
+version = "0.5.0"
 description = "Evidence-first comparison and release decision support for Suno song candidates"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -32,6 +32,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+separation = [
+  "onnxruntime>=1.23,<2",
+  "protobuf>=5,<8",
+]
 asr = [
   "mlx-whisper>=0.4.3,<0.5; sys_platform == 'darwin' and platform_machine == 'arm64'",
 ]

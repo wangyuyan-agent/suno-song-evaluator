@@ -1,5 +1,54 @@
 # Changelog
 
+## 0.5.0 - 2026-12-13
+
+- Added a score and waveform player to the project overview with relative
+  position switching, paired passage playback and links to saved parts.
+  The listening room now has a chapter index and loads detailed notes on demand.
+- Shared a bounded analysis pass across audio measurements, waveforms and
+  feature extraction. Repeated runs reuse stable measurements while writing
+  new reports. Identical blind WAV files share storage on the server.
+- Reduced first-load traffic with compact page data, versioned interface
+  assets and waveform summaries. Task polling pauses in hidden tabs.
+- Added [repeatable local benchmarks](docs/performance.md) and regression
+  checks for analysis, blind playback, page loading and long scores.
+- Added opt-in GPT-6.3 Astra audio reviews to the project workspace, CLI and
+  HTTP API. Independent listening precedes the creative brief and the final
+  comparison. Multiple candidates, reference passages and abstention are supported.
+- Added timestamped playback, excerpt questions, reversed-order listening,
+  revision prompts and standalone Markdown production notes.
+- Added standard Suno v6 Advanced plans for individual versions, section edits,
+  single-variable experiments and a text-only follow-up for existing reviews.
+  Existing v6-mini plans keep their original model label.
+- Added a local two-register pitch display with synchronized keys, looping,
+  note seeking and selection of the visible passage for follow-up.
+- Added aligned instrument staves for browser-local MIDI and WAV stems, plus
+  separately confirmed mix-based estimates with single or multi-track MIDI export.
+- Added solo, backing-only and multi-part playback with independent levels.
+  Imported WAV stems and synthesized MIDI share a browser audio clock.
+  Saved scores can guide local audio separation for short mixed excerpts.
+  An optional, checksum-verified Demucs engine separates six source groups
+  in a local process. Adding a voice preserves the timing of the playing tracks.
+  The overview can also create a temporary score for the current passage
+  without a cloud review. Playback skips quiet lead-ins when soloing a part.
+- Made saved parts and on-demand separation accessible during named review,
+  comparison, reference listening and follow-up playback. The full-song player
+  separates from the current position. Blind trials keep identities hidden.
+- Added a Compose overlay for CPU-only ONNX separation with a read-only model
+  mount. The model and recordings stay outside the release and container image.
+- Listed voices and instruments above both scores, including explicit MIDI
+  instrument names and General MIDI sounds in the selected passage.
+- Updated blind listening with a round summary, Chinese calibration guidance,
+  consecutive playback and a pale green interface. New rounds shuffle once,
+  preserving existing trial order and drafts.
+- Updated the navigation and primary controls to pale green on warm white.
+  The home overture plays through native WAV audio and supports range requests.
+- Added per-job consent, budget reservations, optional cumulative limits,
+  interruption recovery and reuse of validated steps.
+- Scoped newly generated intake IDs to the project so a revision can keep a
+  copy of the original without changing existing manifests or listening history.
+- Kept audio judgments separate from release policy and the text-only narrator.
+
 ## 0.4.0 - 2026-11-08
 
 - Added explicit passwordless Tailscale Serve mode with an exact HTTPS origin,

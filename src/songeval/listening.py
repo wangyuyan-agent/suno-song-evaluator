@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+import hashlib
+import io
+import os
 import secrets
-from collections.abc import Iterable
+import shutil
+import tempfile
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -9,8 +14,9 @@ import numpy as np
 import pyloudnorm as pyln
 import soundfile as sf
 
-from .audio import load_audio
+from .audio import DecodedAudio, read_excerpts
 from .enums import ComparisonOutcome, CraftAttribute
+from .media_cache import FileVersion, MediaCache
 from .models import (
     ArtifactReview,
     DifferenceHotspot,
@@ -36,9 +42,24 @@ class BlindBundle:
 
     def public_payload(self) -> dict:
         """Return only opaque references; no title, duration, batch or lineage."""
+        # 只给整轮合计，不能从某一组的公开字段判断版本、对应组或校准位置。
+        real = [trial for trial in self.session.trials if trial.probe_type == "real"]
+        real_ids = {trial.id for trial in real}
+        pairs = {
+            frozenset((secret.canonical_a_artifact_id, secret.canonical_b_artifact_id))
+            for secret in self.trials
+            if secret.trial_id in real_ids
+        }
         return {
             "session_id": self.session.id,
             "blinded": True,
+            "round_summary": {
+                "version_count": len({item for pair in pairs for item in pair}),
+                "version_pairs": len(pairs),
+                "excerpt_pairs": len({trial.pair_key for trial in real}),
+                "comparison_trials": len(real),
+                "calibration_trials": len(self.session.trials) - len(real),
+            },
             "trials": [
                 {
                     "trial_id": trial.id,
@@ -226,11 +247,15 @@ def build_blind_session(
             "blind listening requires at least two candidates with a comparable "
             "audio hotspot"
         )
+    # 创建时只打乱一次。交换左右的复听和校准不再固定排在相邻或末尾位置。
+    # 已存轮次直接从记录恢复，保持原有组号和草稿。
+    secrets.SystemRandom().shuffle(trials)
+    by_trial = {secret.trial_id: secret for secret in secrets_for_trials}
     session = ListeningSession(project_id=project_id, trials=tuple(trials))
     return BlindBundle(
         session=session,
         stimuli=tuple(stimuli),
-        trials=tuple(secrets_for_trials),
+        trials=tuple(by_trial[trial.id] for trial in trials),
     )
 
 
@@ -518,75 +543,168 @@ def merge_project_reviews(
     )
 
 
-def materialize_blind_media(
-    bundle: BlindBundle,
-    output_dir: str | Path,
-) -> dict[str, Path]:
-    """Create temporary blind-listening clips.
+# 缓存每对片段的文件索引，不留 PCM。随机样本号始终独立，换位只交换索引。
+_Clip = tuple[FileVersion, float, float, float]
+_pairs = MediaCache[tuple[FileVersion, ...]](512, 512, lambda _: 1)
 
-    The original files are read-only. Real trials are pairwise loudness-matched
-    by attenuating only the louder stimulus. Loudness-variant calibration trials
-    preserve their relative level difference and apply only shared attenuation
-    to avoid clipping. No path uses a limiter or segment-wise dynamics.
-    """
-    destination = Path(output_dir)
-    destination.mkdir(parents=True, exist_ok=True)
-    by_id = {item.sample_id: item for item in bundle.stimuli}
-    outputs: dict[str, Path] = {}
-    for trial in bundle.session.trials:
-        secrets_for_pair = (by_id[trial.left.sample_id], by_id[trial.right.sample_id])
-        decoded = []
-        for secret in secrets_for_pair:
-            audio = load_audio(secret.source_path)
-            start = max(0, int(round(secret.start_s * audio.sample_rate_hz)))
-            end = min(
-                len(audio.samples),
-                int(round(secret.end_s * audio.sample_rate_hz)),
+
+def _clip_gains(
+    decoded: list[np.ndarray],
+    rate: int,
+    clips: tuple[_Clip, ...],
+    variant: bool,
+) -> list[float]:
+    if variant:
+        return [-max(0.0, *(clip[3] for clip in clips))] * len(clips)
+    if len(clips) == 1:
+        return [0.0]
+    meter = pyln.Meter(rate)
+    try:
+        levels = [float(meter.integrated_loudness(values)) for values in decoded]
+        if all(np.isfinite(levels)):
+            return [min(levels) - level for level in levels]
+    except (ValueError, ZeroDivisionError):
+        pass
+    rms = [float(np.sqrt(np.mean(values**2) + 1e-12)) for values in decoded]
+    target = min(rms)
+    return [min(0.0, 20.0 * np.log10(target / max(level, 1e-12))) for level in rms]
+
+
+def _store_clip(root: Path, samples: np.ndarray, rate: int) -> FileVersion:
+    """仅完整落盘的同内容 PCM 文件能供多轮复用，不覆盖旧轮次或链接。"""
+    stream = io.BytesIO()
+    sf.write(stream, samples, rate, format="WAV", subtype="PCM_16")
+    data = stream.getbuffer()
+    target = root / (hashlib.sha256(data).hexdigest() + ".wav")
+    if not target.exists():
+        created = False
+        with tempfile.NamedTemporaryFile(dir=root, suffix=".wav") as staging:
+            staging.write(data)
+            staging.flush()
+            try:
+                os.link(staging.name, target)
+            except FileExistsError:
+                pass
+            else:
+                created = True
+        if created:
+            return FileVersion.read(target)
+    if (
+        target.is_symlink()
+        or target.stat().st_size != len(data)
+        or target.read_bytes() != data
+    ):
+        raise ValueError("盲听片段校验失败，请检查本地媒体目录")
+    return FileVersion.read(target)
+
+
+def _render_clips(
+    root: Path,
+    clips: tuple[_Clip, ...],
+    variant: bool,
+    decode: Callable[[FileVersion, float, float], DecodedAudio],
+) -> tuple[FileVersion, ...]:
+    decoded = []
+    rate = None
+    for source, start, end, offset in clips:
+        excerpt = decode(source, start, end)
+        if not len(excerpt.samples):
+            raise ValueError(
+                "stimulus has no decodable frames inside its requested window"
             )
-            if end <= start:
-                raise ValueError(
-                    f"stimulus {secret.sample_id} has no decodable frames "
-                    "inside its requested window"
-                )
-            values = np.asarray(audio.samples[start:end], dtype=np.float64)
-            values = values * (10 ** (secret.gain_variant_db / 20.0))
-            decoded.append((values, audio.sample_rate_hz))
-        if decoded[0][1] != decoded[1][1]:
+        if rate is not None and rate != excerpt.sample_rate_hz:
             raise ValueError(
                 "stimuli sample rates must match for blind materialization"
             )
-        sample_rate = decoded[0][1]
-        levels: list[float | None] = []
-        meter = pyln.Meter(sample_rate)
-        for values, _ in decoded:
-            try:
-                level = float(meter.integrated_loudness(values))
-                levels.append(level if np.isfinite(level) else None)
-            except (ValueError, ZeroDivisionError):
-                levels.append(None)
-        if trial.probe_type == "loudness_variant":
-            common_attenuation_db = -max(
-                0.0,
-                *(secret.gain_variant_db for secret in secrets_for_pair),
-            )
-            gains = [common_attenuation_db, common_attenuation_db]
-        elif all(level is not None for level in levels):
-            target = min(float(level) for level in levels if level is not None)
-            gains = [min(0.0, target - float(level)) for level in levels]
-        else:
-            rms = [float(np.sqrt(np.mean(values**2) + 1e-12)) for values, _ in decoded]
-            target = min(rms)
-            gains = [
-                min(0.0, 20.0 * np.log10(target / max(level, 1e-12))) for level in rms
-            ]
-        for secret, (values, _), gain_db in zip(
-            secrets_for_pair,
-            decoded,
-            gains,
-            strict=True,
-        ):
-            output = destination / f"{secret.sample_id}.wav"
-            matched = values * (10 ** (gain_db / 20.0))
-            sf.write(output, matched.astype(np.float32), sample_rate, subtype="PCM_16")
-            outputs[secret.sample_id] = output
+        rate = excerpt.sample_rate_hz
+        values = excerpt.samples.astype(np.float64)
+        if offset:
+            values *= 10 ** (offset / 20.0)
+        decoded.append(values)
+    if any(not clip[0].current() for clip in clips):
+        raise ValueError("提取片段时录音有变动，请重新分析")
+    gains = _clip_gains(decoded, rate, clips, variant)
+    rendered = []
+    for values, gain in zip(decoded, gains, strict=True):
+        if gain:
+            values *= 10 ** (gain / 20.0)
+        rendered.append(_store_clip(root, values.astype(np.float32), rate))
+    return tuple(rendered)
+
+
+def prepare_blind_media(bundle: BlindBundle, pool: Path) -> dict[str, Path]:
+    """保留独立的匿名样本号，按需解码和配对衰减。相同 WAV 跨轮只存一份。"""
+    pool.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if pool.is_symlink():
+        raise ValueError("盲听缓存目录不能是符号链接")
+    root = pool.resolve()
+    by_id = {item.sample_id: item for item in bundle.stimuli}
+    sources = {p: FileVersion.read(p) for p in {s.source_path for s in bundle.stimuli}}
+    outputs: dict[str, Path] = {}
+    excerpts = MediaCache[DecodedAudio](64, 32 << 20, lambda a: a.samples.nbytes)
+
+    def decode(source: FileVersion, start: float, end: float) -> DecodedAudio:
+        def read():
+            # 批量解码相同音源的短窗口。限制单次预读，避免大型项目占用整曲内存。
+            spans = {
+                (s.start_s, s.end_s)
+                for s in bundle.stimuli
+                if sources[s.source_path] == source
+            }
+            if sum(b - a for a, b in spans) > 32:
+                spans = {(start, end)}
+            all_audio = read_excerpts(source.path, spans)
+            result = all_audio.pop((start, end))
+            for (a, b), audio in all_audio.items():
+                excerpts.get((source, a, b), lambda value=audio: value)
+            return result
+
+        return excerpts.get((source, start, end), read)
+
+    local: dict[tuple, tuple[FileVersion, ...]] = {}
+    for trial in bundle.session.trials:
+        ids = (trial.left.sample_id, trial.right.sample_id)
+        pair = tuple(
+            (sources[s.source_path], s.start_s, s.end_s, s.gain_variant_db)
+            for s in (by_id[i] for i in ids)
+        )
+        clips = tuple(sorted(set(pair)))
+        variant = trial.probe_type == "loudness_variant"
+        key = (root, clips, variant)
+        if key not in local:
+
+            def compute(items=clips, calibration=variant):
+                return _render_clips(root, items, calibration, decode)
+
+            found = _pairs.get(key, compute)
+            if not all(f.current() for f in found):
+                _pairs.discard(key)
+                found = _pairs.get(key, compute)
+            local[key] = found
+        for sample_id, clip in zip(ids, pair, strict=True):
+            outputs[sample_id] = local[key][clips.index(clip)].path
     return outputs
+
+
+def export_blind_media(media: dict[str, Path], output_dir: Path) -> dict[str, Path]:
+    """每个匿名编号都导出独立文件。修改导出包不会影响服务或其他轮次。"""
+    output_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    outputs = {}
+    for sample_id, source in media.items():
+        destination = output_dir / f"{sample_id}.wav"
+        if destination.parent != output_dir:
+            raise ValueError("无效的盲听样本编号")
+        with source.open("rb") as src, destination.open("xb") as dst:
+            shutil.copyfileobj(src, dst)
+        outputs[sample_id] = destination
+    return outputs
+
+
+def materialize_blind_media(
+    bundle: BlindBundle, output_dir: str | Path
+) -> dict[str, Path]:
+    """保留离线接口的 sample_id.wav 文件名，不暴露内部缓存。"""
+    with tempfile.TemporaryDirectory(prefix="song-eval-clips-") as tmp:
+        return export_blind_media(
+            prepare_blind_media(bundle, Path(tmp)), Path(output_dir)
+        )

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from itertools import combinations
 from pathlib import Path
 
@@ -8,8 +9,7 @@ from .audio import (
     FeatureSeries,
     analyze_structure,
     compare_feature_series,
-    extract_features,
-    measure_audio,
+    inspect_recording,
 )
 from .enums import (
     AcquisitionPath,
@@ -26,15 +26,18 @@ from .evaluation import (
     promote_common_mode_defects,
 )
 from .lineage import ArtifactGraph, common_craft_regions
+from .media_cache import FileVersion, MediaCache
 from .models import (
     AnalysisRun,
     ArtifactReview,
+    AudioMetrics,
     CandidateAssessment,
     Defect,
     ProjectAnalysisReport,
     ProjectManifest,
     ProjectReviewPacket,
     ReleaseArtifact,
+    StructureAnalysis,
 )
 from .recommendation import recommend
 from .reference import (
@@ -44,6 +47,57 @@ from .reference import (
     preflight_reference,
 )
 from .util import utc_now
+from .waveform import remember_waveform
+
+
+@dataclass(frozen=True)
+class _RecordingFacts:
+    metrics: AudioMetrics
+    features: FeatureSeries
+    structure: StructureAnalysis
+
+    def byte_cost(self) -> int:
+        # 只保留紧凑的客观特征。结构边界、检查项与对象头预留固定空间。
+        return (32 << 10) + sum(
+            v.nbytes for v in vars(self.features).values() if hasattr(v, "nbytes")
+        )
+
+
+_recordings = MediaCache[_RecordingFacts](48, 32 << 20, _RecordingFacts.byte_cost)
+
+
+def _recording_facts(
+    path: Path,
+    artifact_id: str,
+    run_id: str,
+    degraded: bool,
+) -> _RecordingFacts:
+    version = FileVersion.read(path)
+
+    def scan() -> _RecordingFacts:
+        metrics, features, peaks = inspect_recording(
+            version.path, artifact_id, run_id, degraded
+        )
+        assert features is not None and peaks is not None
+        structure = analyze_structure(features, artifact_id, run_id)
+        if not version.current():
+            raise ValueError("分析期间录音有变动，请重新分析")
+        remember_waveform(version, peaks, metrics.measured_file_duration_s)
+        for v in vars(features).values():
+            if hasattr(v, "setflags"):
+                v.setflags(write=False)
+        return _RecordingFacts(metrics, features, structure)
+
+    facts = _recordings.get((version, degraded), scan)
+    # 同一个文件可以在多个项目中以不同身份出现。新运行只继承音频事实。
+    ids = {"artifact_id": artifact_id, "analysis_run_id": run_id}
+    return _RecordingFacts(
+        facts.metrics.model_copy(
+            update={**ids, "technical_checks": dict(facts.metrics.technical_checks)}
+        ),
+        facts.features,
+        facts.structure.model_copy(update=ids),
+    )
 
 
 class ProjectAnalyzer:
@@ -103,12 +157,13 @@ class ProjectAnalyzer:
             if not path.exists():
                 warnings.append(f"{artifact.id}: local path does not exist")
                 continue
-            metric = measure_audio(
+            facts = _recording_facts(
                 path,
                 artifact.id,
                 run.id,
-                acquisition_degraded=not artifact.format_sensitive_comparison_allowed,
+                not artifact.format_sensitive_comparison_allowed,
             )
+            metric = facts.metrics
             metrics.append(metric)
             if (
                 artifact.measured_file_duration_s is not None
@@ -125,9 +180,8 @@ class ProjectAnalyzer:
                     f"{artifact.id}: platform/measured duration mismatch "
                     f"{artifact.duration_mismatch_s:+.6f}s"
                 )
-            series = extract_features(path)
-            features[artifact.id] = series
-            structures.append(analyze_structure(series, artifact.id, run.id))
+            features[artifact.id] = facts.features
+            structures.append(facts.structure)
         structure_by_artifact = {item.artifact_id: item for item in structures}
         metrics_by_artifact = {item.artifact_id: item for item in metrics}
 
@@ -269,6 +323,8 @@ class ProjectAnalyzer:
                                 artifact_id=artifact.id,
                                 reference_path=reference_artifact.local_path,
                                 target_path=artifact.local_path,
+                                reference_features=features.get(reference_artifact.id),
+                                target_features=features.get(artifact.id),
                                 null_baselines=review.null_baselines.get(directive.id),
                                 batch_variance_floors=review.batch_variance_floors.get(
                                     directive.id

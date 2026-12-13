@@ -1,16 +1,18 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
 
-from .audio import FeatureSeries, extract_features, load_audio
+from .audio import FeatureSeries, extract_features, read_excerpt
 from .enums import (
     BoundaryQuality,
     EvaluationStatus,
     PreservationIntent,
     Provenance,
 )
+from .media_cache import FileVersion
 from .models import (
     PreflightFinding,
     PreservationDirective,
@@ -29,6 +31,16 @@ DIRTY_BOUNDARIES = {
 }
 
 
+@lru_cache(maxsize=256)
+def _silence_ratio(source: FileVersion, start: float, end: float) -> float:
+    mono = read_excerpt(source.path, start, end).mono
+    if not source.current():
+        raise ValueError("分析期间参考录音有变动，请重新分析")
+    if not len(mono):
+        return 1.0
+    return float(np.mean(np.abs(np.asarray(mono, dtype=np.float64)) < 10 ** (-50 / 20)))
+
+
 def analyze_reference_facts(
     segment: ReferenceSegment,
     *,
@@ -39,15 +51,9 @@ def analyze_reference_facts(
 ) -> ReferenceSegment:
     """Populate objective facts while retaining declared semantic annotations."""
     features = features or extract_features(source_path)
-    audio = load_audio(source_path)
-    start_s = min(segment.start_s, audio.duration_s)
-    end_s = min(segment.end_s, audio.duration_s)
-    start_sample = int(round(start_s * audio.sample_rate_hz))
-    end_sample = int(round(end_s * audio.sample_rate_hz))
-    mono = np.asarray(audio.mono[start_sample:end_sample], dtype=np.float64)
-    silence_ratio = (
-        float(np.mean(np.abs(mono) < 10 ** (-50 / 20))) if len(mono) else 1.0
-    )
+    start_s = min(segment.start_s, features.duration_s)
+    end_s = min(segment.end_s, features.duration_s)
+    silence_ratio = _silence_ratio(FileVersion.read(source_path), start_s, end_s)
     frame_mask = (features.times_s >= start_s) & (features.times_s <= end_s)
     indices = np.flatnonzero(frame_mask)
     if len(indices):
@@ -517,14 +523,16 @@ def evaluate_exact_or_melody_retention(
     null_baselines: dict[str, float] | None,
     batch_variance_floors: dict[str, float] | None,
     acquisition_comparable: bool = False,
+    reference_features: FeatureSeries | None = None,
+    target_features: FeatureSeries | None = None,
 ) -> PreservationEvaluation:
     if directive.preservation_intent not in {
         PreservationIntent.EXACT_AUDIO,
         PreservationIntent.MELODY_RHYTHM,
     }:
         raise ValueError("directive is not exact_audio or melody_rhythm")
-    reference = extract_features(reference_path)
-    target = extract_features(target_path)
+    reference = reference_features or extract_features(reference_path)
+    target = target_features or extract_features(target_path)
     null_baselines = null_baselines or {}
     batch_variance_floors = batch_variance_floors or {}
     pitch = _family_result(

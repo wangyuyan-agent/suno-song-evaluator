@@ -26,7 +26,7 @@ from .importers import (
     build_local_project,
     build_suno_project,
 )
-from .models import ProjectRecord, StoredAnalysisReport
+from .models import ProjectManifest, ProjectRecord, StoredAnalysisReport
 from .reporting import render_markdown
 from .util import project_key, utc_now
 
@@ -76,6 +76,7 @@ class IntakeRequest(BaseModel):
     selected_clip_ids: tuple[str, ...] = ()
     upload_paths: tuple[str, ...] = ()
     original_filenames: tuple[str, ...] = ()
+    comparison_source_id: str | None = None
     lyrics: str | None = Field(default=None, max_length=100_000)
     style: str | None = Field(default=None, max_length=10_000)
     exclude: str | None = Field(default=None, max_length=10_000)
@@ -297,6 +298,20 @@ class IntakeJobStore:
             ).fetchall()
         return [self._from_row(row) for row in rows]
 
+    def summaries(self, *, limit: int = 50) -> list[dict]:
+        """首页只显示任务进度。保留完整的原始记录，但不反复传输来源和创作要求。"""
+        with self._connection() as connection:
+            rows = connection.execute(
+                """SELECT id,status,step,progress,error,kind,
+                          json_extract(request_json,'$.title') AS title,
+                          coalesce(json_array_length(request_json,
+                                   '$.original_filenames'),0) AS file_count,
+                          json_extract(result_json,'$.project_url') AS project_url
+                   FROM intake_jobs ORDER BY created_at DESC LIMIT ?""",
+                (limit,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def job_ids(self) -> set[str]:
         with self._connection() as connection:
             rows = connection.execute("SELECT id FROM intake_jobs").fetchall()
@@ -510,6 +525,47 @@ class IntakePaths:
             )
 
 
+def _scope_intake(manifest: ProjectManifest, baseline: str | None) -> ProjectManifest:
+    """自动导入的实体按项目隔离。手工清单和历史记录的 ID 保持原样。"""
+    suffix = project_key(manifest.project_id)[-20:]
+
+    def local(key: str | None) -> str | None:
+        return f"{key}_{suffix}" if key else None
+
+    def scoped(item, *links):
+        return item.model_copy(
+            update={k: local(getattr(item, k)) for k in ("id", *links)}
+        )
+
+    artifacts = [scoped(a, "take_id") for a in manifest.artifacts]
+    if baseline:
+        original = artifacts[0]
+        artifacts[0] = original.model_copy(
+            update={
+                "raw_payload": {
+                    **original.raw_payload,
+                    "comparison_source_id": baseline,
+                }
+            }
+        )
+    return manifest.model_copy(
+        update={
+            "acquisition_snapshots": [
+                scoped(s, "revision_of") for s in manifest.acquisition_snapshots
+            ],
+            "generation_events": [scoped(e) for e in manifest.generation_events],
+            "takes": [scoped(t, "generation_event_id") for t in manifest.takes],
+            "artifacts": artifacts,
+            "edges": [
+                scoped(
+                    e, "parent_artifact_id", "child_artifact_id", "generation_event_id"
+                )
+                for e in manifest.edges
+            ],
+        }
+    )
+
+
 class IntakeService:
     def __init__(
         self,
@@ -667,9 +723,9 @@ class IntakeService:
                             f"{oversized_measured}"
                         )
             checkpoint("importing_project", 60)
+            manifest = _scope_intake(result.manifest, request.comparison_source_id)
             with Database(self.db_path) as database:
-                database.import_manifest(result.manifest)
-            manifest = result.manifest
+                database.import_manifest(manifest)
             warnings = list(result.warnings)
         else:
             checkpoint("resuming_project", 65)

@@ -1,11 +1,13 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
-  <rect width="32" height="32" rx="9" fill="#f4f2ed"/>
-  <rect x=".75" y=".75" width="30.5" height="30.5" rx="8.25" fill="none" stroke="#d7d2c8" stroke-width="1.5"/>
-  <g fill="none" stroke="#171613" stroke-linecap="round" stroke-width="2">
-    <path d="M8 18v-4"/>
-    <path d="M12 21V11"/>
-    <path d="M16 24V8"/>
-    <path d="M20 21V11"/>
-    <path d="M24 18v-4"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 52 52">
+  <defs><linearGradient id="foil" x2=".7" y2="1"><stop stop-color="#296747"/><stop offset="1" stop-color="#4d8057"/></linearGradient></defs>
+  <circle cx="26" cy="26" r="25" fill="#fffef7"/>
+  <g fill="none" stroke="url(#foil)" stroke-width="1.4" stroke-linecap="round">
+    <circle cx="26" cy="26" r="22.6"/>
+    <path d="M15 30a12.8 12.8 0 0 1 11-17m-15 17a16.8 16.8 0 0 1 12-20M41 24a15.4 15.4 0 0 1-14 17m9-14a11 11 0 0 1-8 10"/>
+    <path d="M26 31v-8l5-1" stroke-width="2.4"/>
+  </g>
+  <g fill="url(#foil)">
+    <ellipse cx="22.8" cy="31" rx="4.6" ry="3.3" transform="rotate(-19 22.8 31)"/>
+    <path fill="#a87734" d="M33 8q.5 7 7 7-6 .4-7 7-.6-6.6-7-7 6.3-.4 7-7Z"/>
   </g>
 </svg>

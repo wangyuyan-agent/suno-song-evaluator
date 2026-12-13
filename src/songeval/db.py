@@ -4,6 +4,7 @@ import sqlite3
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -301,6 +302,32 @@ class Database:
                 (model_type.__name__, project_id),
             ).fetchall()
         return [model_type.model_validate_json(row["payload_json"]) for row in rows]
+
+    def latest(
+        self, model_type: type[T], project_id: str, *, session_id: str | None = None
+    ) -> T | None:
+        """只解析最新一条大记录。保持带时区、微秒时间及并列记录的原有选择顺序。"""
+        sql = "SELECT id,created_at FROM entities WHERE kind=? AND project_id=?"
+        args = [model_type.__name__, project_id]
+        if session_id is not None:
+            sql += " AND json_extract(payload_json,'$.session_id')=?"
+            args.append(session_id)
+        with self._lock:
+            rows = self.connection.execute(
+                sql + " ORDER BY created_at,id", args
+            ).fetchall()
+        if not rows:
+            return None
+        if any(row["created_at"] is None for row in rows):
+            # 兼容未填时间索引的旧记录，仅在此时回读 JSON。
+            items = self.list(model_type, project_id)
+            return max(
+                (i for i in items if session_id is None or i.session_id == session_id),
+                key=lambda item: item.created_at,
+                default=None,
+            )
+        winner = max(rows, key=lambda row: datetime.fromisoformat(row["created_at"]))
+        return self.get(model_type, winner["id"])
 
     def list_projects(self) -> list[ProjectRecord]:
         with self._lock:

@@ -3,11 +3,12 @@
 
   const bootstrapNode = document.getElementById("app-bootstrap");
   const bootstrap = JSON.parse(bootstrapNode.textContent || "{}");
+  bootstrapNode.remove();
   const app = document.getElementById("app");
   const nav = document.getElementById("app-nav");
   const main = document.getElementById("app-main");
   const toastRegion = document.getElementById("toast-region");
-  const audioCache = new Map();
+  const waveforms = new Map();
   const waveformRequests = new WeakMap();
   const deferredWaveforms = new WeakMap();
   const waveformObserver =
@@ -27,11 +28,13 @@
       : null;
 
   const ICONS = {
-    brand: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 15V9m4 9V6m4 14V4m4 13V7m4 8V9"/></svg>',
+    link: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 15 6-6M10 7l2-2a5 5 0 0 1 7 7l-2 2M14 17l-2 2a5 5 0 0 1-7-7l2-2"/></svg>',
+    code: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg>',
     projects:
       '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><rect x="14" y="14" width="6" height="6" rx="1"/></svg>',
     overview:
-      '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="16" height="6" rx="1"/></svg>',
+      '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 17V6l11-3v11M9 9l11-3"/><g fill="currentColor"><ellipse cx="6" cy="17.6" rx="3.2" ry="2.3" transform="rotate(-20 6 17.6)"/><ellipse cx="17" cy="14.6" rx="3.2" ry="2.3" transform="rotate(-20 17 14.6)"/></g></svg>',
+    astra: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 15v-3a9 9 0 0 1 18 0v3M3 13h4v7H5a2 2 0 0 1-2-2ZM21 13h-4v7h2a2 2 0 0 0 2-2ZM10 11v4m4-6v8"/></svg>',
     blind:
       '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h2l1.4-5 2.4 10 2.2-13 2.2 15 2.4-12 1.6 8 1.3-3H21"/></svg>',
     named:
@@ -51,8 +54,8 @@
 
   const REASON_LABELS = {
     warmth_fullness: "温暖度与饱满度",
-    hook_catchiness: "Hook 与抓耳度",
-    vocal_timbre_identity: "主唱质感与身份",
+    hook_catchiness: "旋律是否抓耳",
+    vocal_timbre_identity: "人声音色与辨识度",
     arrangement_harmony_development: "编曲与和声发展",
     lyric_delivery: "歌词表达",
     ending_completeness: "结尾完成度",
@@ -88,6 +91,8 @@
   };
 
   const REQUIREMENT_LABELS = {
+    "Frozen burden-bearing lyric lines": "关键歌词保持原文",
+    "No drums or percussion": "不加入鼓或打击乐",
     "Captured generation lyrics and section order": "捕获的歌词与段落顺序",
     "Captured generation style intent": "捕获的生成风格意图",
     "Frozen lyrics must remain correct and intelligible":
@@ -190,15 +195,32 @@
   const EVIDENCE_TRANSLATIONS = new Map([
     [
       "Analysis is available, but formal recommendation is withheld.",
-      "已有分析结果，但正式发布建议仍被保留。",
+      "本地分析已完成。以下项目还需核实，暂缓给出发布建议。",
     ],
     [
       "ProjectDecisionPolicy is missing",
-      "尚未显式声明项目决策规则",
+      "请在具名复核中设置发布规则",
     ],
+    ["ProjectDecisionPolicy has not been fully declared by the user", "请在具名复核中确认发布规则"],
+    ["Compliance floor is missing", "尚未设置需求匹配的最低标准"],
+    ["N/A ceiling is missing", "尚未设置未判断项（N/A）的比例上限"],
+    ["critical Compliance evidence is indeterminate", "关键创作要求是否满足仍需核实"],
+    ["cross-Brief compliance_vs_target is missing", "各版创作要求不同，尚未按同一目标逐版复核"],
+    ["No candidates were supplied.", "没有可供比较的版本。"],
+    ["candidate set is empty", "请先导入候选录音"],
+    ["All candidates failed the T1 gate.", "全部版本都有已确认的严重问题。"],
+    ["The hard failure is common-mode; selecting another take in this batch cannot fix it.",
+      "这批录音都有同一处问题，换一个版本也无法满足这项硬性要求。"],
+    ["The T1 failures are candidate-specific.", "不同版本需要分别处理各自的严重问题。"],
+    ["No T1 survivor met the declared Compliance floor.", "排除严重问题后，余下的版本均未达到需求匹配的最低标准。"],
+    ["Compliance floor eliminated every survivor", "没有版本满足全部发布条件"],
+    ["Only one candidate survived T1 and Compliance gating.", "只有这个版本同时通过了严重问题与需求匹配检查。"],
+    ["Only one Take survived T1 and Compliance gating.", "只有这一条录音通过了严重问题与需求匹配检查。"],
+    ["Artifact-level selection within a Take is tied.", "同一条录音有多个成品并列，请再听一遍。"],
+    ["All declared directional axes tie or conflict.", "各项判断打平或互有取舍，暂时选不出唯一版本。"],
     [
       "blind-listening probes failed; subjective round invalid",
-      "匿名盲听探针尚未通过，主观轮次无效",
+      "盲听还未通过校准，这轮选择暂不计入复核",
     ],
     [
       "no valid blind-listening evidence",
@@ -208,6 +230,19 @@
 
   function localizeEvidence(value, context = null) {
     const text = displayValue(value, "");
+    const missing = text.match(/^(.+): Compliance is missing$/);
+    if (missing) {
+      const candidate = context && findCandidate(context, missing[1]);
+      return `${candidate?.title || missing[1]} 尚未核对创作要求`;
+    }
+    const tied = text.match(/^take (.+): no unique ReleaseArtifact$/);
+    if (tied) return `录音 ${tied[1]} 还需人工选定发布文件`;
+    const axis = text.match(/^(\w+) exceeds the declared noise threshold$/);
+    if (axis && AXIS_LABELS[axis[1]]) return `${AXIS_LABELS[axis[1]][0]}的差异超过了设定的容差`;
+    const cost = text.match(/^alternate loses on (\w+)(?: at ([\d.]+)s)?$/);
+    if (cost && AXIS_LABELS[cost[1]]) {
+      return `${AXIS_LABELS[cost[1]][0]}稍弱${cost[2] ? "（" + formatTime(Number(cost[2])) + "）" : ""}`;
+    }
     const complianceNa = text.match(
       /^(.+): Compliance N\/A exceeds policy ceiling$/
     );
@@ -234,6 +269,7 @@
   }
 
   function requirementSummary(requirement) {
+    if (typeof requirement.value === "boolean") return requirement.value ? "是" : "否";
     const value =
       typeof requirement.value === "string"
         ? requirement.value
@@ -350,7 +386,7 @@
     });
   }
 
-  function pageHeader({ kicker, title, subtitle = [], actions = [] }) {
+  function pageHeader({ kicker, title, subtitle = [], actions = [], overture = false }) {
     const titleBlock = create("div", {}, [
       create("p", { className: "page-kicker", text: kicker }),
       create("h1", { className: "page-title", text: title }),
@@ -363,6 +399,7 @@
     return create("header", { className: "page-head" }, [
       titleBlock,
       create("div", { className: "head-actions" }, actions),
+      overture ? window.Notation.cover(bootstrap.overture) : null,
     ]);
   }
 
@@ -428,6 +465,29 @@
     return payload;
   }
 
+  // 任务本身在服务端继续。标签页不可见时不发进度请求，回来后只补一次。
+  function deferRefresh(callback, delay) {
+    const tick = () => {
+      if (document.hidden) {
+        document.addEventListener("visibilitychange", tick);
+        return;
+      }
+      cancel();
+      callback();
+    };
+    const timer = window.setTimeout(tick, delay);
+    function cancel() {
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", tick);
+    }
+    return cancel;
+  }
+
+  // 全屏元素以外的提示不可见。复听区增加、重复和已满都沿用同一反馈。
+  document.addEventListener("fullscreenchange", () => {
+    (document.fullscreenElement || document.body).append(toastRegion);
+  });
+
   function toast(message, kind = "") {
     const node = create("div", {
       className: `toast${kind ? ` ${kind}` : ""}`,
@@ -468,6 +528,10 @@
       html: ICONS[icon],
       on: onClick && !disabled ? { click: onClick } : undefined,
     });
+    const navLabels = {
+      projects: "项目", overview: "总览", astra: "听评室", blind: "盲听", named: "复核", plan: "参考段",
+    };
+    item.append(create("span", { className: "nav-caption", text: navLabels[icon], "aria-hidden": "true" }));
     return item;
   }
 
@@ -495,6 +559,16 @@
                 onWorkspaceView("overview");
               }
             : undefined,
+        }),
+        navItem({
+          label: "Astra 听评",
+          icon: "astra",
+          href: `/projects/${encodeURIComponent(projectId)}?view=astra`,
+          active: active === "astra",
+          onClick: onWorkspaceView ? (event) => {
+            event.preventDefault();
+            onWorkspaceView("astra");
+          } : undefined,
         }),
         navItem({
           label: blindUrl ? "盲听工作台" : "尚未创建盲听轮次",
@@ -534,42 +608,44 @@
         className: "brand",
         href: "/",
         "aria-label": "Song Evaluator 项目列表",
-        html: ICONS.brand,
-      }),
+      }, [create("img", {src:document.querySelector('link[rel="icon"]').href,width:44,height:44,alt:""})]),
       list,
       create("div", { className: "nav-meta" }, [
-        create("strong", { text: project?.title || "本地运行" }),
+        create("strong", { text: project?.title || "私有分析" }),
         create("span", {
-          text: project ? "不会上传至 Suno" : "Private analysis",
+          text: project ? "不上传至 Suno" : "PRIVATE",
         }),
       ])
     );
   }
 
-  async function decodeAudio(url) {
-    if (!audioCache.has(url)) {
-      audioCache.set(
-        url,
-        (async () => {
-          const response = await fetch(url);
-          if (!response.ok) throw new Error(`音频读取失败（${response.status}）`);
-          const buffer = await response.arrayBuffer();
-          const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-          if (!AudioContextClass) throw new Error("浏览器不支持音频解码");
-          const context = new AudioContextClass();
-          try {
-            return await context.decodeAudioData(buffer.slice(0));
-          } finally {
-            await context.close();
-          }
-        })()
-      );
+  async function fetchWaveform(url, { start, end }) {
+    const wave = new URL(url, location.origin);
+    if (wave.origin !== location.origin) throw new Error("仅支持本地录音");
+    wave.pathname = wave.pathname.endsWith("/audio")
+      ? wave.pathname.slice(0, -5) + "waveform"
+      : wave.pathname + "/waveform";
+    if (Number.isFinite(start)) wave.searchParams.set("start", start);
+    if (Number.isFinite(end)) wave.searchParams.set("end", end);
+    const key = wave.href;
+    let pending = waveforms.get(key);
+    if (!pending) {
+      pending = fetch(wave).then(async (response) => {
+        if (!response.ok) throw new Error("所选区间暂时无法读取");
+        const peaks = new Uint8Array(await response.arrayBuffer());
+        const seconds = Number(response.headers.get("X-Clip-Seconds"));
+        if (!peaks.length || !seconds) throw new Error("未读到有效的波形");
+        return { peaks, seconds };
+      });
+      // 仅留当前标签页最近的缩略图，不让浏览器为绘图下载完整录音。
+      if (waveforms.size >= 96) waveforms.delete(waveforms.keys().next().value);
+      waveforms.set(key, pending);
     }
-    const pending = audioCache.get(url);
     try {
       return await pending;
-    } finally {
-      if (audioCache.get(url) === pending) audioCache.delete(url);
+    } catch (error) {
+      if (waveforms.get(key) === pending) waveforms.delete(key);
+      throw error;
     }
   }
 
@@ -584,34 +660,32 @@
     const context = canvas.getContext("2d");
     context.clearRect(0, 0, canvas.width, canvas.height);
     try {
-      const audio = await decodeAudio(url);
+      const { peaks, seconds } = await fetchWaveform(url, options);
       if (waveformRequests.get(canvas) !== requestToken) return null;
-      const samples = audio.getChannelData(0);
-      const columns = Math.max(40, Math.floor(canvas.width / (options.dense ? 3 : 5)));
-      const step = Math.max(1, Math.floor(samples.length / columns));
+      const columns = Math.min(peaks.length, Math.max(40,
+        Math.floor(canvas.width / (options.dense ? 3 : 5))
+      ));
       const center = canvas.height / 2;
       const maxHeight = canvas.height * 0.42;
       context.strokeStyle = options.color || "rgba(23,22,19,.48)";
       context.lineWidth = Math.max(1, scale);
       context.beginPath();
       for (let index = 0; index < columns; index += 1) {
-        const start = index * step;
-        const end = Math.min(samples.length, start + step);
+        const start = Math.floor((index * peaks.length) / columns);
+        const end = Math.floor(((index + 1) * peaks.length) / columns);
         let peak = 0;
-        for (let sample = start; sample < end; sample += Math.max(1, Math.floor(step / 180))) {
-          peak = Math.max(peak, Math.abs(samples[sample]));
-        }
-        const x = (index / Math.max(1, columns - 1)) * canvas.width;
-        const height = Math.max(scale, peak * maxHeight);
+        for (let i = start; i < end; i++) peak = Math.max(peak, peaks[i]);
+        const x = ((index + 0.5) / columns) * canvas.width;
+        const height = Math.max(scale, (peak / 255) * maxHeight);
         context.moveTo(x, center - height);
         context.lineTo(x, center + height);
       }
       context.stroke();
       canvas.setAttribute(
         "aria-label",
-        `由当前音频解码生成的波形，时长 ${formatDuration(audio.duration)}`
+        `由当前音频解码生成的波形，时长 ${formatDuration(seconds)}`
       );
-      return audio.duration;
+      return seconds;
     } catch (error) {
       if (waveformRequests.get(canvas) !== requestToken) return null;
       context.strokeStyle = options.errorColor || "rgba(23,22,19,.18)";
@@ -648,12 +722,12 @@
   function operationLabel(operation) {
     const labels = {
       raw: "原始候选",
-      crop: "Crop",
-      edit_crop: "Crop",
-      cover: "Cover",
-      replace_section: "Replace Section",
-      extend: "Extend",
-      remaster: "Remaster",
+      crop: "裁剪",
+      edit_crop: "裁剪",
+      cover: "翻唱",
+      replace_section: "替换片段",
+      extend: "续写",
+      remaster: "重新母带处理",
       unknown: "操作未知",
     };
     return labels[operation] || displayValue(operation, "操作未知");
@@ -914,15 +988,15 @@
       }, [
         create("div", { className: "intake-lead" }, [
           create("div", {}, [
-            create("h3", { text: "从 Suno 公开链接开始" }),
-            create("p", { text: "先读取并核对候选，再由你明确创建分析任务。工具不会生成歌曲、上传到 Suno 或消耗 credits。" }),
+            create("h3", { text: "从 Suno 导入" }),
+            create("p", { text: "粘贴公开链接，读取歌单后勾选要比较的版本。" }),
           ]),
           statusChip("只读 Suno", "recorded"),
         ]),
         create("div", { className: "form-grid intake-primary-fields" }, [
-          intakeField("项目 ID", fields.projectId, "创建后不可修改；可使用中文、字母、数字和连字符。"),
+          intakeField("Suno 分享或 Playlist 链接", url, "仅限 suno.com", "span-2"),
           intakeField("项目名称", fields.title),
-          intakeField("Suno 分享或 Playlist 链接", url, "只允许 suno.com。", "span-2"),
+          intakeField("项目 ID", fields.projectId, "创建后不可修改。可用中文、字母、数字和连字符。"),
         ]),
         create("div", { className: "intake-preview-action" }, [preview, previewStatus]),
         clipRoot,
@@ -1072,7 +1146,7 @@
                   body: JSON.stringify(parsed),
                 });
                 if (fields.analyze.checked) {
-                  await api(`/projects/${encodeURIComponent(imported.project_id)}/analysis`, {
+                  await api(`/projects/${encodeURIComponent(imported.project_id)}/analysis?compact=true`, {
                     method: "POST",
                     body: JSON.stringify({ review: null }),
                   });
@@ -1137,6 +1211,7 @@
     }
 
     modes = modeDefinitions.map(([value, label]) => button(label, {
+      icon: {suno:"link",upload:"blind",advanced:"code"}[value],
       variant: value === source ? "active" : "",
       onClick: () => selectMode(value),
     }));
@@ -1226,8 +1301,8 @@
         }),
         cleanup
       );
-    } else if (job.result?.project_url) {
-      actions.push(button("打开项目", { href: job.result.project_url, variant: "primary", trailingIcon: "arrow" }));
+    } else if (job.project_url || job.result?.project_url) {
+      actions.push(button("打开项目", { href: job.project_url || job.result.project_url, variant: "primary", trailingIcon: "arrow" }));
     }
     return create("article", { className: `intake-job ${job.status}` }, [
       create("div", { className: "intake-job-main" }, [
@@ -1235,7 +1310,7 @@
           create("strong", { text: job.title }),
           statusChip(statusLabels[job.status] || job.status, job.status === "succeeded" ? "recorded" : job.status === "failed" ? "unknown" : "manual"),
         ]),
-        create("small", { text: `${job.source.kind === "suno" ? "Suno 链接" : `${job.source.filenames.length} 个上传文件`} · ${job.step}` }),
+        create("small", { text: `${job.kind === "suno" ? "Suno 链接" : `${job.file_count ?? job.source.filenames.length} 个上传文件`} · ${job.step}` }),
         create("div", { className: "job-progress", role: "progressbar", "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": job.progress }, [
           create("span", { style: `width:${job.progress}%` }),
         ]),
@@ -1249,27 +1324,23 @@
     renderNavigation({ active: "projects" });
     const [projects, initialJobs] = await Promise.all([
       api("/projects"),
-      api("/intake-jobs"),
+      api("/intake-jobs?compact=true"),
     ]);
-    const page = create("div", { className: "page" });
+    const page = create("div", { className: "page library-page" });
     const projectBody = create("div");
     const jobBody = create("div", { className: "intake-jobs" });
     const guardrails = create("div", { className: "intake-guardrails" }, [
-      create("p", { text: "不登录或操作你的 Suno 账户，也不会点赞、删除或发布。" }),
-      create("p", { text: "不生成或再生成歌曲，不会消耗任何 Suno credits。" }),
-      create("p", { text: "“上传”只指浏览器到你的私有服务器；音频不会发往 Suno 或 LLM。" }),
-      create("p", { text: "源文件逐字节保存；未采集的元数据保持空缺，不做推测填充。" }),
+      create("p", { text: "只读公开链接，不登录或操作你的 Suno 账户。" }),
+      create("p", { text: "原始音频保存在私有服务上。确认 Astra 听评前，录音不会发往 OpenAI。" }),
+      create("p", { text: "作曲方案由你带回 Suno。本工具不生成歌曲，不消耗 Suno credits。" }),
     ]);
     let jobs = initialJobs;
-    let refreshTimer = null;
+    let cancelRefresh, sequence = 0;
     const projectSection = section("已有项目", `${projects.length} 个项目`, projectBody);
 
     function scheduleRefresh(delay) {
-      if (refreshTimer !== null) window.clearTimeout(refreshTimer);
-      refreshTimer = window.setTimeout(() => {
-        refreshTimer = null;
-        refreshJobs();
-      }, delay);
+      cancelRefresh?.();
+      cancelRefresh = deferRefresh(refreshJobs, delay);
     }
 
     function renderProjects(items) {
@@ -1293,6 +1364,7 @@
               className: "project-row",
               href: `/projects/${encodeURIComponent(project.id)}`,
             }, [
+              create("i", { className: "album-spine", "aria-hidden": "true", html: ICONS.overview }),
               create("div", {}, [
                 create("strong", { text: project.title }),
                 create("small", { text: project.id }),
@@ -1305,9 +1377,18 @@
     }
 
     async function refreshJobs() {
+      cancelRefresh?.();
+      const ticket = ++sequence;
       const previous = new Map(jobs.map((job) => [job.id, job.status]));
       try {
-        jobs = await api("/intake-jobs");
+        const fresh = await api("/intake-jobs?compact=true");
+        if (ticket !== sequence) return;
+        if (JSON.stringify(jobs) === JSON.stringify(fresh)) {
+          if (jobs.some((job) => job.status === "queued" || job.status === "running"))
+            scheduleRefresh(900);
+          return;
+        }
+        jobs = fresh;
         renderJobs();
         const newlySucceeded = jobs.some(
           (job) => job.status === "succeeded" && previous.get(job.id) !== "succeeded"
@@ -1316,6 +1397,7 @@
           renderProjects(await api("/projects"));
         }
       } catch (error) {
+        if (ticket !== sequence) return;
         toast(error.message, "error");
         if (jobs.some((job) => job.status === "queued" || job.status === "running")) {
           scheduleRefresh(3000);
@@ -1336,28 +1418,29 @@
       );
       if (jobs.some((job) => job.status === "queued" || job.status === "running")) {
         scheduleRefresh(900);
-      } else if (refreshTimer !== null) {
-        window.clearTimeout(refreshTimer);
-        refreshTimer = null;
-      }
+      } else cancelRefresh?.();
     }
 
     const composer = buildIntakeComposer((job) => {
+      ++sequence;
       jobs = [job, ...jobs.filter((item) => item.id !== job.id)];
       renderJobs();
       jobBody.scrollIntoView({ behavior: "smooth", block: "center" });
       scheduleRefresh(300);
     });
-    window.addEventListener("pagehide", () => {
-      if (refreshTimer !== null) window.clearTimeout(refreshTimer);
-    }, { once: true });
+    window.addEventListener("pagehide", () => cancelRefresh?.());
+    window.addEventListener("pageshow", (event) => {
+      if (event.persisted) scheduleRefresh(0);
+    });
     page.append(
       pageHeader({
-        kicker: "NEW ANALYSIS",
-        title: "听清候选之间的区别",
-        subtitle: ["Suno 链接或本地音频", "私有服务器分析", "不生成歌曲"],
+        kicker: "SONG EVALUATOR",
+        overture: true,
+        title: "听见每一版的不同",
+        subtitle: ["对照录音、挑选版本，把修改建议带回 Suno。"],
         actions: [
           button("查看已有项目", {
+            trailingIcon:"arrow",
             onClick: () => projectBody.scrollIntoView({ behavior: "smooth" }),
           }),
         ],
@@ -1366,12 +1449,12 @@
     page.append(
       create("div", { className: "intake-dashboard" }, [
         create("div", { className: "intake-primary-column" }, [
-          section("新建分析项目", "先确认来源，再开始处理", composer, "不会操作你的 Suno 账户"),
+          section("新建分析项目", "", composer, "本地分析  /  可选 Astra 听评"),
           section("导入与分析任务", "可恢复、取消或重试", jobBody),
         ]),
         create("aside", { className: "intake-side-column", "aria-label": "项目与安全边界" }, [
           projectSection,
-          section("这个入口不会做什么", "明确边界", guardrails),
+          section("录音与隐私", "", guardrails),
         ]),
       ])
     );
@@ -1404,7 +1487,7 @@
     const entries = [
       ["候选时长", allDurations ? "已测量" : "未采集", allDurations ? "measured" : "unknown"],
       ["技术分析", report ? "已测量" : "未采集", report ? "measured" : "unknown"],
-      ["盲听轮次", validBlind ? "已记录" : context.latest_listening ? "未通过" : "未采集", validBlind ? "recorded" : "manual"],
+      ["盲听轮次", validBlind ? "已记录" : context.latest_listening?.failures?.length ? "待复听" : context.latest_listening ? "进行中" : "未开始", validBlind ? "recorded" : "manual"],
       ["具名复核", named ? "已记录" : "需要人工", named ? "recorded" : "manual"],
       ["决策规则", policy ? "已确认" : "需要人工", policy ? "recorded" : "manual"],
       ["最终人工选择", finalChoice ? "已记录" : "需要人工", finalChoice ? "recorded" : "manual"],
@@ -1424,13 +1507,13 @@
         "等待分析证据",
         emptyState(
           "尚未运行分析",
-          "先运行技术分析，工具才会在证据允许时给出词典序建议；缺失证据不会被补成结论。",
+          "先分析录音，再按项目中约定的优先顺序比较各版。",
           button("运行初次分析", {
             variant: "primary",
             onClick: async () => {
               try {
                 setBusy(true);
-                await api(`/projects/${encodeURIComponent(context.project.id)}/analysis`, {
+                await api(`/projects/${encodeURIComponent(context.project.id)}/analysis?compact=true`, {
                   method: "POST",
                   body: JSON.stringify({ review: null }),
                 });
@@ -1516,18 +1599,18 @@
               }),
               create("p", {
                 text:
-                  recommendation.alternate_costs?.join("；") ||
-                  "作为词典序备选保留；不代表音乐质量高低。",
+                  recommendation.alternate_costs?.map((item) => localizeEvidence(item, context)).join(" · ") ||
+                  "按项目设定的优先顺序保留为备选。",
               }),
             ]),
           ])
         : create("p", {
             className: "table-note",
-            text: "当前证据没有产生可陈述的备选。工具不会用输入顺序补位。",
+            text: "目前还没有足够依据选出备选版本。",
           }),
       create("p", {
         className: "table-note",
-        text: "建议只引用已测量、已记录或人工确认的证据；各轴不合并为总分。",
+        text: "按你确认的优先顺序逐项比较，各项不合并为总分。",
       }),
     ]);
     if (recordedChoice) {
@@ -1607,12 +1690,12 @@
     return create("section", { className: "section" }, [
       create("header", { className: "section-head" }, [
         create("h2", { className: "section-title" }, [
-          create("span", { text: "建议" }),
-          create("small", { text: "依据已记录的证据" }),
+          create("span", { text: "发布规则建议" }),
+          create("small", { text: "独立于 Astra 意见，依据人工复核与本地证据" }),
         ]),
         create("span", {
           className: "section-meta",
-          text: recommendation.status === "recommended" ? "词典序建议" : "明确弃权",
+          text: recommendation.status === "recommended" ? "已按优先顺序选出" : "证据不足或仍然并列",
         }),
       ]),
       create("div", { className: "recommendation-grid" }, [primary, alternatePanel]),
@@ -1667,147 +1750,251 @@
     ]);
   }
 
-  function candidateSection(context) {
-    if (!context.candidates.length) {
-      return section("候选记录", "", emptyState("没有候选", "当前项目没有可分析的发布候选。"));
-    }
-    const recommendation = context.latest_report?.recommendation;
-    const order = new Map(
-      [
-        recommendation?.recommended_artifact_id,
-        recommendation?.alternate_artifact_id,
-      ]
-        .filter(Boolean)
-        .map((id, index) => [id, index])
-    );
-    const candidates = [...context.candidates].sort((a, b) => {
-      const aOrder = order.has(a.artifact_id) ? order.get(a.artifact_id) : 99;
-      const bOrder = order.has(b.artifact_id) ? order.get(b.artifact_id) : 99;
-      return aOrder - bOrder;
+  // 试听按钮与波形共用一个音频元素，谱面、键盘和试听进度始终来自同一个时钟。
+  function recordingStrip(audio, candidate, { select, onPlay, ending = false } = {}) {
+    const length = () => Number.isFinite(audio.duration) ? audio.duration :
+      (candidate.measured_duration_s || candidate.platform_duration_s || 0);
+    const toggle = button("", { icon: "play", variant: "record-play" });
+    const clock = create("time", { className: "strip-time" });
+    const canvas = create("canvas", { className: "strip-wave", role: "img", "aria-label": "加载波形" });
+    const seek = create("input", {
+      type: "range", step: 0.05, min: 0, max: length() || 1, value: 0,
+      "aria-label": "定位 " + candidate.title, disabled: !length(),
     });
-    const table = create("table", { className: "candidate-table" });
-    table.append(
-      create("thead", {}, [
-        create("tr", {}, [
-          create("th", { text: "记录 ID", style: "width:31%" }),
-          create("th", { text: "真实音频波形", style: "width:31%" }),
-          create("th", { text: "时长", style: "width:11%" }),
-          create("th", { text: "已记录的内容" }),
-        ]),
-      ])
-    );
-    const tbody = create("tbody");
-    for (const candidate of candidates) {
-      const recommended =
-        candidate.artifact_id === recommendation?.recommended_artifact_id;
-      const canvas = create("canvas", {
-        className: "metric-lines",
-        role: "img",
-        "aria-label": "正在生成真实音频波形",
-      });
-      const note =
-        candidate.artifact_id === recommendation?.recommended_artifact_id
-          ? "当前词典序建议"
-          : candidate.artifact_id === recommendation?.alternate_artifact_id
-            ? "当前备选"
-            : candidate.assessment
-              ? "已有分析评估"
-              : "尚未形成评估";
-      const row = create("tr", { className: recommended ? "recommended" : "" }, [
-        create("td", {}, [
-          create("div", { className: "candidate-id" }, [
-            create("span", { className: "candidate-marker", "aria-hidden": "true" }),
-            create("span", {}, [
-              create("strong", { text: candidate.title }),
-              create("small", {
-                text: `${operationLabel(candidate.operation)} · ${
-                  candidate.parent_state === "unknown"
-                    ? "父级来源未知"
-                    : candidate.parent_state || "无已声明父级"
-                }`,
-              }),
-            ]),
-          ]),
-        ]),
-        create("td", {}, [canvas]),
-        create("td", {
-          className: "duration",
-          text: formatDuration(
-            candidate.measured_duration_s || candidate.platform_duration_s
-          ),
-        }),
-        create("td", { className: "table-note", text: note }),
-      ]);
-      tbody.append(row);
-      requestAnimationFrame(() => {
-        drawWaveformWhenVisible(canvas, candidate.audio_url, {
-          color: recommended ? "rgba(7,85,217,.70)" : "rgba(23,22,19,.34)",
-        });
-      });
+    const wave = create("div", { className: "strip-rail" }, [canvas, seek]);
+    const play = () => audio.play().catch(error => {
+      if (error.name !== "AbortError") toast("音频暂时无法播放，请检查本地录音。", "error");
+    });
+    function update() {
+      const duration = length(), t = Math.min(duration, audio.currentTime);
+      clock.textContent = t > 0 ? formatDuration(t) + " / " + formatDuration(duration) : formatDuration(duration);
+      seek.max = duration || 1;
+      seek.disabled = !duration;
+      seek.value = t;
+      seek.setAttribute("aria-valuetext", formatTime(t) + " / " + formatTime(duration));
+      wave.classList.toggle("has-played", t > 0);
+      wave.style.setProperty("--position", (duration ? (t / duration) * 100 : 0) + "%");
     }
-    table.append(tbody);
-    return section(
-      "候选记录",
-      `${candidates.length} 条 · 波形由当前本地音频生成`,
-      table,
-      "不从波形外观推断音乐质量"
-    );
+    function state() {
+      const playing = !audio.paused && !audio.ended;
+      toggle.innerHTML = playing ? ICONS.pause : ICONS.play;
+      toggle.setAttribute("aria-label", (playing ? "暂停 " : "播放 ") + candidate.title);
+      toggle.title = playing ? "暂停" : "播放录音";
+      toggle.classList.toggle("is-playing", playing);
+      update();
+    }
+    toggle.addEventListener("click", () => {
+      if (!audio.paused) return audio.pause();
+      select?.(true);
+      if (audio.ended) audio.currentTime = 0;
+      play();
+    });
+    seek.addEventListener("input", () => {
+      const value = Number(seek.value);
+      select?.();
+      audio.currentTime = value;
+      // preload=none 时浏览器只记下起点，尚不会触发 seeking 或 timeupdate。
+      audio.dispatchEvent(new Event("scoreseek"));
+      update();
+    });
+    // 拖动或点击进度不自动播放。激活其他候选时暂停原来的音源。
+    audio.addEventListener("play", () => {
+      main.querySelectorAll("audio").forEach(other => {
+        if (other !== audio && !other.paused) other.pause();
+      });
+      onPlay?.();
+    });
+    for (const event of ["play", "pause", "ended", "loadedmetadata", "error"]) {
+      audio.addEventListener(event, state);
+    }
+    for (const event of ["timeupdate", "seeked", "seeking"]) audio.addEventListener(event, update);
+    const tail = ending && length() ? button("听结尾", {
+      variant: "quiet listen-ending",
+      title: "从最后 10 秒开始播放",
+      onClick: () => {
+        audio.currentTime = Math.max(0, length() - 10);
+        play();
+      },
+    }) : null;
+    const host = create("div", { className: "record-strip" }, [toggle, wave, clock, tail, audio]);
+    audio.hidden = true;
+    state();
+    drawWaveformWhenVisible(canvas, candidate.audio_url, { color: "#537d6a", dense: true });
+    return host;
   }
 
-  function hotspotSection(context) {
-    const comparisons = context.latest_report?.comparisons || [];
-    const hotspots = comparisons.flatMap((comparison) =>
-      (comparison.hotspots || []).map((hotspot) => ({ comparison, hotspot }))
-    );
-    if (!hotspots.length) {
-      return section(
-        "时间轴差异热点",
-        "",
-        emptyState(
-          "尚未获得差异定位",
-          "热点只来自实际的多特征分析。工具不会用“听起来不同”或波形外观推断差异位置与原因。"
-        ),
-        "未采集"
-      );
+  function candidateSection(context) {
+    if (!context.candidates.length) {
+      return { root: section("候选录音", "", emptyState("没有候选", "当前项目没有可分析的发布候选。")) };
     }
-    const body = create(
-      "div",
-      { className: "requirements" },
-      hotspots.slice(0, 6).map(({ comparison, hotspot }, index) => {
+    const library = partLibrary(context);
+    const recommendation = context.latest_report?.recommendation;
+    const list = create("div", { className: "candidate-table" });
+    const score = create("div");
+    const comparison = create("div", { className: "compare-phrase", hidden: true });
+    const panel = create("div", { className: "audition-score" }, [comparison, score]);
+    let excerpt = null;
+    const sync = create("input", { type: "checkbox" });
+    const syncLabel = create("label", { className: "sync-position", title: "按时长比例跳转，段落可能不同" }, [
+      sync, "切换时跟随进度",
+    ]);
+    const heading = create("div", { className: "audition-head" }, [
+      create("h2", { text: "候选试听" }),
+      context.candidates.length > 1 ? syncLabel : null,
+    ]);
+    let selected = null;
+    const rows = context.candidates.map((candidate, index) => {
+      const id = candidate.artifact_id;
+      const number = String(index + 1).padStart(2, "0");
+      const name = candidate.title || id;
+      const duration = candidate.measured_duration_s || candidate.platform_duration_s || 0;
+      const audio = create("audio", { preload: "none", src: candidate.audio_url });
+      const facts = [operationLabel(candidate.operation)];
+      if (candidate.parent_state === "unknown") facts.push("来源待确认");
+      if (id === recommendation?.recommended_artifact_id) facts.push("发布建议首选");
+      else if (id === recommendation?.alternate_artifact_id) facts.push("备选");
+      else if (!candidate.assessment) facts.push("待评估");
+      const pick = create("button", { type: "button", className: "record-title",
+        "aria-pressed": "false", title: name + " · " + id }, [
+        create("i", { text: number, "aria-hidden": "true" }),
+        create("strong", { text: name }),
+        create("small", { text: facts.join(" · ") }),
+      ]);
+      const row = create("div", { className: "record-row" });
+      const item = { audio, pick, row, duration, select, id, number, name };
+      window.Notation.limitPlayback(audio, () => selected === item ? excerpt?.end_s : null);
+      function select(follow = false, fragment = null) {
+        if (selected === item && excerpt === fragment) return;
+        const previousAudio = selected?.audio;
+        const resume = follow && sync.checked && selected?.duration && duration;
+        const playing = resume && !previousAudio.paused;
+        const fraction = resume ? previousAudio.currentTime / selected.duration : 0;
+        if (selected) {
+          selected.pick.setAttribute("aria-pressed", "false");
+          selected.row.classList.remove("selected");
+          previousAudio.pause();
+        }
+        selected = item;
+        excerpt = fragment;
+        comparison.hidden = !fragment;
+        row.classList.add("selected");
+        pick.setAttribute("aria-pressed", "true");
+        if (resume) audio.currentTime = Math.min(0.999, fraction) * duration;
+        if (duration && candidate.audio_url) {
+          score.replaceChildren(listeningScore(library, audio, candidate.audio_url, {
+            artifact_id: id, start_s: 0, end_s: duration, section: name, ...fragment,
+          }, fragment ? "播放片段" : "播放全曲"));
+        } else {
+          score.replaceChildren(emptyState("暂时没有随听谱", "录音时长或文件不可用。"));
+        }
+        if (playing && !fragment) audio.play().catch(error => {
+          if (error.name !== "AbortError") toast("无法继续播放这版录音。", "error");
+        });
+      }
+      pick.addEventListener("click", () => select(true));
+      row.append(pick, recordingStrip(audio, candidate, {
+        select,
+        onPlay: () => { if (selected !== item) select(); },
+      }));
+      list.append(row);
+      return item;
+    });
+    function auditionPair(spans, startIndex, label) {
+      const sides = spans.map(({id, start_s, end_s}) => {
+        const item = rows.find(r => r.id === id);
+        if (!item || !item.duration || !Number.isFinite(start_s) || start_s < 0 ||
+            !Number.isFinite(end_s) || end_s <= start_s || start_s >= item.duration) return null;
+        return { item, span: { start_s, end_s: Math.min(end_s, item.duration), section: item.name } };
+      });
+      if (sides.some(side => !side)) return toast("对应录音或时间范围不可用。", "error");
+      function listen(i) {
+        const { item, span } = sides[i];
+        item.select(false, span);
+        controls.forEach((b, k) => b.setAttribute("aria-pressed", String(k === i)));
+        item.audio.currentTime = span.start_s;
+        item.audio.play().catch(error => {
+          if (error.name !== "AbortError") toast("无法播放这段录音。", "error");
+        });
+      }
+      const controls = sides.map(({item, span}, i) =>
+        button("听 " + item.number + " · " + formatTime(span.start_s), {
+          icon: "play", variant: "quiet", title: item.name, onClick: () => listen(i),
+        })
+      );
+      comparison.replaceChildren(create("strong", { text: label }), ...controls,
+        button("返回全曲", { variant: "quiet", onClick: () => {
+          selected.select();
+          selected.pick.focus({ preventScroll: true });
+        } }));
+      listen(startIndex);
+      controls[startIndex].focus({ preventScroll: true });
+      panel.scrollIntoView({ block: "center" });
+    }
+
+    rows[0].select();
+    const root = create("section", { className: "audition", "aria-label": "候选试听" }, [
+      create("div", { className: "audition-library" }, [
+        heading, list,
+        create("p", { className: "audition-help", text: "点曲名换谱，拖动波形定位。跟随进度按时长比例跳转，歌词可能错开。" }),
+      ]),
+      panel,
+    ]);
+    return { root, auditionPair };
+  }
+
+  function hotspotSection(context, auditionPair) {
+    const comparisons = context.latest_report?.comparisons || [];
+    // 先展示每对录音最值得听的一处，避免长列表里前两个版本占满首屏。
+    const hotspots = comparisons.flatMap((comparison) =>
+      (comparison.hotspots || []).map((hotspot, order) => ({ comparison, hotspot, order }))
+    ).sort((a,b) => a.order - b.order);
+    if (!hotspots.length) return section(
+      "听听差异", "",
+      emptyState("还没有可对照的片段", "至少需要两个候选版本，并完成音频分析。")
+    );
+    const body = create("div", { className: "requirements highlights" });
+    let count = 0;
+    const more = button("显示更多片段", { variant: "quiet", onClick: appendRows });
+    function appendRows() {
+      more.remove();
+      for (const { comparison, hotspot } of hotspots.slice(count, count + 6)) {
         const a = findCandidate(context, comparison.artifact_a_id);
         const b = findCandidate(context, comparison.artifact_b_id);
-        return create("div", { className: "requirement-row" }, [
-          create("span", {
-            className: "row-index",
-            text: String(index + 1).padStart(2, "0"),
-          }),
+        const spans = [
+          { id: a?.artifact_id, start_s: hotspot.a_start_s, end_s: hotspot.a_end_s },
+          { id: b?.artifact_id, start_s: hotspot.b_start_s, end_s: hotspot.b_end_s },
+        ];
+        const kind = {
+          pitch_harmony: "旋律与和声",
+          rhythm_onset: "节奏与起音",
+          energy_structure: "力度与结构",
+        }[hotspot.feature_family] || hotspot.feature_family;
+        count++;
+        const controls = [a,b].map((candidate, i) => {
+          const span = spans[i];
+          const n = String(context.candidates.indexOf(candidate) + 1).padStart(2, "0");
+          const disabled = !candidate?.audio_url || !auditionPair;
+          return button((disabled ? "录音不可用" : "听 " + n) + " · " +
+            formatTime(span.start_s) + "–" + formatTime(span.end_s), {
+              icon: "play", variant: "quiet", title: candidate?.title, disabled,
+              onClick: () => auditionPair(spans, i, kind),
+            });
+        });
+        body.append(create("div", { className: "highlight-row" }, [
           create("div", {}, [
-            create("strong", {
-              text: `${a?.title || "候选 A"} ${formatTime(
-                hotspot.a_start_s
-              )}–${formatTime(hotspot.a_end_s)} ↔ ${
-                b?.title || "候选 B"
-              } ${formatTime(hotspot.b_start_s)}–${formatTime(hotspot.b_end_s)}`,
+            create("strong", {text: kind}),
+            create("p", {
+              title: localizeEvidence(hotspot.evidence, context),
+              text: [a?.title || "版本 A", b?.title || "版本 B"].join("  /  "),
             }),
-            create("p", { text: localizeEvidence(hotspot.evidence, context) }),
           ]),
-          statusChip(
-            {
-              pitch_harmony: "旋律 / 和声",
-              rhythm_onset: "节奏 / 起音",
-              energy_structure: "能量 / 结构",
-            }[hotspot.feature_family] || hotspot.feature_family,
-            "measured"
-          ),
-        ]);
-      })
-    );
-    return section(
-      "时间轴差异热点",
-      "",
-      body,
-      `${hotspots.length} 处实际分析结果`
-    );
+          create("div", {className:"highlight-actions"}, controls),
+        ]));
+      }
+      if (count < hotspots.length) body.append(more);
+    }
+    appendRows();
+    return section("听听差异", "按全曲进度匹配，点击时间对照原声", body, hotspots.length + " 处");
   }
 
   function axisSection(context) {
@@ -1840,7 +2027,7 @@
           (evaluation) => evaluation.status === "fail"
         ).length;
         const evidenceCount = evaluations.reduce(
-          (count, evaluation) => count + (evaluation.observations?.length || 0),
+          (count, evaluation) => count + (evaluation.observation_count ?? evaluation.observations?.length ?? 0),
           0
         );
         const status = !evaluations.length
@@ -1876,11 +2063,11 @@
       report?.comparisons?.some((comparison) => comparison.hotspots?.length)
     );
     const subtitle = [
-      `${context.candidates.length} 条候选记录`,
-      report ? `分析运行 ${report.run.id}` : "尚未运行分析",
+      `${context.candidates.length} 个版本`,
+      report ? "已完成本地分析" : "尚未运行分析",
       context.lineage.unknown_parent_count
         ? `${context.lineage.unknown_parent_count} 个父级来源未知`
-        : "谱系按已记录证据呈现",
+        : "已记录版本来源",
     ];
     const actions = [];
     if (report) {
@@ -1936,7 +2123,7 @@
           disabled: !context.latest_listening && !canCreateBlind,
           title:
             !context.latest_listening && !canCreateBlind
-              ? "至少需要两个带有可比差异热点的候选"
+              ? "至少需要两个有可比片段的版本"
               : undefined,
           onClick: async () => {
             if (context.latest_listening?.valid) {
@@ -1948,7 +2135,7 @@
               return;
             }
             if (!report) {
-              toast("请先运行分析，才能建立盲听刺激。", "error");
+              toast("请先运行分析，找出适合盲听的片段。", "error");
               return;
             }
             await createBlindRound();
@@ -1956,17 +2143,19 @@
         }
       )
     );
+    const audition = candidateSection(context);
     const page = create("div", { className: "page" }, [
       pageHeader({
-        kicker: "项目总览 / PROJECT OVERVIEW",
+        kicker: "PROJECT OVERVIEW",
         title: context.project.title,
         subtitle,
         actions,
       }),
+      audition.root,
+      report ? astra.banner(context, navigate) : null,
+      canCreateBlind ? hotspotSection(context, audition.auditionPair) : null,
       recommendationSection(context),
       evidenceSection(context),
-      candidateSection(context),
-      hotspotSection(context),
       create("div", { className: "two-column" }, [
         axisSection(context),
         create("div", {}, [
@@ -2068,7 +2257,7 @@
       previousWallTime = performance.now();
       update();
     });
-    audio.addEventListener("timeupdate", update);
+    audio.addEventListener("timeupdate", () => update());
     audio.addEventListener("ended", () => {
       update(true);
       previousTime = null;
@@ -2076,11 +2265,34 @@
     });
   }
 
-  function candidateReviewCard(candidate, serverReview, draft, formState) {
+  function partLibrary({ project, astra }) {
+    return window.createPartLibrary(project.id, () => astra.jobs, api);
+  }
+
+  function listeningScore(library, audio, url, span, playLabel) {
+    return window.Notation.listen({
+      audio,
+      playLabel,
+      library,
+      readParts: library.exact(span) ? () => library.read(span) : null,
+      url: url.replace(/\/audio$/, "/note-trace"),
+      span,
+      active: () => span,
+      play: (_, start) => {
+        audio.currentTime = start;
+        audio.play().catch((e) => {
+          if (e.name !== "AbortError") toast("无法播放，请检查音频来源。", "error");
+        });
+      },
+    });
+  }
+
+  function candidateReviewCard(candidate, serverReview, draft, formState, library) {
+    const duration = candidate.measured_duration_s || candidate.platform_duration_s;
     const card = create("section", { className: "section", dataset: { artifactId: candidate.artifact_id } });
     const audio = create("audio", {
       controls: true,
-      preload: "metadata",
+      preload: "none",
       src: candidate.audio_url,
     });
     const endingSelect = create("select", {
@@ -2100,7 +2312,7 @@
     const endingHelper = create("small", {
       text: savedEnding
         ? "已载入上一轮人工确认；可重新播放后修改。"
-        : "请先播放到最后 10 秒，工具才允许记录结尾判断。",
+        : "听完末尾 10 秒后，就可以记录结尾判断。",
     });
     audioWasAuditioned(audio, endingSelect, endingHelper);
     const requirements = create("div", { className: "requirements" });
@@ -2144,25 +2356,24 @@
     if (!candidate.requirements.length) {
       requirements.append(
         emptyState(
-          "该 Brief 没有可评估要求",
-          "正式推荐会继续弃权；界面不会创建替代要求。"
+          "这版还没有可核对的创作要求",
+          "请在创作约束中填写要求后再评估。"
         )
       );
     }
     const endingSummary = candidate.ending
       ? candidate.ending.classification === "active_audio_at_boundary" ||
         candidate.ending.classification === "likely_abrupt_boundary"
-        ? "自动诊断发现边界处仍有活动音频，只能作为定位证据。"
-        : `自动诊断：${endingLabel(
-            candidate.ending.classification
-          )}；仍由人确认。`
+        ? "录音结束时仍有声音，请听一下有没有被截断。"
+        : `结尾初判为「${endingLabel(candidate.ending.classification)}」，请听后确认。`
       : "尚未运行结尾诊断。";
     card.append(
       create("header", { className: "section-head" }, [
         create("h2", { className: "section-title" }, [
           create("span", { text: candidate.title }),
           create("small", {
-            text: `${candidate.artifact_id} · ${formatDuration(
+            title: candidate.artifact_id,
+            text: `${formatDuration(
               candidate.measured_duration_s || candidate.platform_duration_s
             )}`,
           }),
@@ -2170,9 +2381,20 @@
         statusChip(operationLabel(candidate.operation), "recorded"),
       ]),
       create("div", { className: "audio-card-body" }, [
-        audio,
+        candidate.audio_url ? recordingStrip(audio, candidate, { ending: true }) : audio,
+        candidate.audio_url && duration
+          ? create("details", { className: "named-phrase" }, [
+              create("summary", { text: "随听谱与乐器分谱" }),
+              listeningScore(library, audio, candidate.audio_url, {
+                artifact_id: candidate.artifact_id,
+                start_s: 0,
+                end_s: duration,
+                section: candidate.title,
+              }, "播放全曲"),
+            ])
+          : null,
         create("div", { className: "audio-meta" }, [
-          create("span", { text: "身份已解锁" }),
+
           create("span", { text: endingSummary }),
         ]),
       ]),
@@ -2194,7 +2416,6 @@
   }
 
   function lyricsSection(context) {
-    const briefs = new Map(context.briefs.map((item) => [item.id, item]));
     const targetBrief =
       context.briefs.find(
         (item) =>
@@ -2256,6 +2477,7 @@
   }
 
   function namedView(context, navigate) {
+    const library = partLibrary(context);
     const draftKey = `song-eval:named:${context.project.id}`;
     let draft = {};
     try {
@@ -2269,8 +2491,8 @@
     const page = create("div", { className: "page" });
     page.append(
       pageHeader({
-        kicker: "具名复核 / NAMED REVIEW",
-        title: "身份已解锁，判断由你完成",
+        kicker: "NAMED REVIEW",
+        title: "具名复核",
         subtitle: [
           context.project.title,
           "自动分析只提供定位",
@@ -2287,45 +2509,43 @@
           }),
           create("p", {
             text:
-              "需求符合、歌词语句、结尾边界和采集限制都必须由你在有声播放中确认；测量不能替代判断。",
+              "逐版听完结尾，再核对歌词与编曲要求。未听清的项目可以暂时留空。",
           }),
         ]),
-        statusChip(
-          context.latest_review ? "已记录，可追加新版本" : "需要人工",
-          context.latest_review ? "recorded" : "manual"
-        ),
+        context.latest_review ? statusChip("可追加新版本", "recorded") : null,
       ])
     );
-    const candidateRoot = create("div");
+    const candidateRoot = create("div", {className:"review-recordings"});
     context.candidates.forEach((candidate) => {
       candidateRoot.append(
         candidateReviewCard(
           candidate,
           serverReviews.get(candidate.artifact_id),
           draft.artifacts?.[candidate.artifact_id],
-          formState
+          formState,
+          library
         )
       );
     });
     page.append(
       section(
-        "候选需求与技术复核",
-        `${context.candidates.length} 条具名候选`,
+        "逐版核对",
+        `${context.candidates.length} 个版本`,
         candidateRoot,
-        "请先完成匿名盲听"
+        context.latest_listening?.valid ? "已完成盲听" : "建议先盲听，再看版本名"
       ),
       lyricsSection(context)
     );
     const policyChecks = [
       [
         "priority",
-        "我确认采用词典序优先级",
+        "按以下优先顺序逐项比较",
         "需求匹配 > 作品完成度 > 直接发布可行性 > 差异身份；各轴不相加。",
       ],
       [
         "abstain",
         "我确认关键未知时弃权",
-        "关键证据未知、盲听无效或词典序仍然并列时，不强行推荐。",
+        "前一项打平才比较下一项。缺少关键证据、盲听未通过或最终仍打平时，暂不推荐。",
       ],
       [
         "preservation",
@@ -2433,7 +2653,7 @@
           }),
         });
         const analysis = await api(
-          `/projects/${encodeURIComponent(context.project.id)}/analysis`,
+          `/projects/${encodeURIComponent(context.project.id)}/analysis?compact=true`,
           {
             method: "POST",
             body: JSON.stringify({ review: null }),
@@ -2496,23 +2716,33 @@
     return page;
   }
 
-  function referenceGraphic(duration) {
-    const bars = Array.from({ length: 86 }, (_, index) => {
-      const value =
-        18 +
-        Math.abs(
-          Math.sin(index * 0.61) * 22 +
-            Math.cos(index * 0.19) * 12
-        );
-      return create("span", {
-        style: `height:${Math.min(56, value)}px`,
-      });
+  function referenceGraphic(projectId, reference, library) {
+    const url = `/projects/${encodeURIComponent(projectId)}/artifacts/${encodeURIComponent(reference.source_artifact_id)}/audio`;
+    const wave = create("canvas", { className: "ear-wave", role: "img" });
+    const { start_s: start, end_s: end } = reference;
+    drawWaveformWhenVisible(wave, url, { start, end, dense: true, color: "#50846d" });
+    const audio = create("audio", { preload: "none", src: url });
+    const toggle = button("试听参考段", {
+      icon: "play",
+      onClick: async () => {
+        if (!audio.paused) return audio.pause();
+        audio.currentTime = start;
+        try {
+          await audio.play();
+        } catch {
+          toast("无法播放参考录音，请核对音频来源。", "error");
+        }
+      },
     });
-    return create("div", {
-      className: "reference-timeline",
-      role: "img",
-      "aria-label": `参考段示意时间轴，记录时长 ${formatDuration(duration)}`,
-    }, bars);
+    window.Notation.limitPlayback(audio, () => end);
+    audio.addEventListener("play", () => toggle.replaceChildren("暂停"));
+    audio.addEventListener("pause", () => toggle.replaceChildren("重听参考段"));
+    return create("div", {}, [
+      create("div", { className: "reference-timeline" }, [toggle, wave, audio]),
+      listeningScore(library, audio, url, {
+        ...reference, artifact_id: reference.source_artifact_id, section: reference.title || "参考段",
+      }),
+    ]);
   }
 
   function renderPlanResult(result, target) {
@@ -2621,26 +2851,23 @@
   }
 
   function planView(context, navigate) {
+    const library = partLibrary(context);
     const page = create("div", { className: "page" });
     page.append(
-      create("div", { className: "project-banner" }, [
-        create("span", {
-          text: `项目：${context.project.title}。参考段、目标候选和回退均从当前数据库读取。`,
-        }),
-        button("回到项目总览", {
-          variant: "quiet",
-          onClick: () => navigate("overview"),
-        }),
-      ]),
       pageHeader({
-        kicker: "参考段 → SUNO 计划 / REFERENCE TO PLAN",
-        title: context.references.length
-          ? "参考段只作为证据"
-          : "先登记参考段，再形成计划",
+        kicker: "REFERENCE STUDY",
+        title: "参考段计划",
         subtitle: [
+          context.project.title,
           `${context.references.length} 个参考段`,
           `${context.directives.length} 条保留指令`,
-          "工具不上传、不生成、不消耗 credits",
+        ],
+        actions: [
+          button("回到项目总览", {
+            variant: "quiet",
+            onClick: () => navigate("overview"),
+          }),
+          button("查看 Astra 听评", { onClick: () => navigate("astra") }),
         ],
       })
     );
@@ -2667,9 +2894,9 @@
                   reference.end_s
                 )}。`,
               }),
-              referenceGraphic(reference.duration_s),
+              referenceGraphic(context.project.id, reference, library),
             ]),
-            "真实登记信息；波形区域仅表示时间范围"
+            "只显示登记区间"
           )
         );
       });
@@ -2872,7 +3099,7 @@
           planStatus.textContent =
             result.status === "actionable"
               ? "计划已生成；执行仍由你在 Suno 中逐步完成。"
-              : "当前证据不足，工具明确弃权。";
+              : "证据不足，暂时无法判断。";
           resultRoot.replaceChildren(
             renderPlanResult(result, findCandidate(context, targetSelect.value))
           );
@@ -2936,7 +3163,7 @@
           create("h3", { text: "尚无可用保留指令" }),
           create("p", {
             text:
-              "登记参考段后才能生成计划。结构感觉可以规划；精确音频、旋律或节奏保留若缺少有效比对证据，将明确弃权。",
+              "先登记参考段，再生成计划。可直接规划结构和氛围。要确认是否保留了原声、旋律或节奏，还需要比对录音。",
           }),
         ])
       );
@@ -2944,29 +3171,56 @@
     return page;
   }
 
+  const astra = window.createAstraWorkspace?.({
+    create, button, pageHeader, section, api, toast, statusChip, candidateLabel,
+    findCandidate, formatTime, formatDuration, drawWaveformWhenVisible, endingLabel, deferRefresh,
+  });
+
   async function bootWorkspace() {
     const projectId = bootstrap.project_id;
-    let context = await api(
-      `/projects/${encodeURIComponent(projectId)}/workspace-context`
+    let context = bootstrap.workspace || await api(
+      `/projects/${encodeURIComponent(projectId)}/workspace-context?compact=true`
     );
+    delete bootstrap.workspace;
     const params = new URLSearchParams(window.location.search);
     let activeView =
       params.get("view") ||
       bootstrap.initial_view ||
       "overview";
-    if (!["overview", "named", "plan"].includes(activeView)) activeView = "overview";
+    if (!["overview", "named", "plan", "astra"].includes(activeView)) activeView = "overview";
+    // 只取消界面读取。后台听评、分析和已提交的保存操作照常进行。
+    let pendingRead;
     const navigate = async (view, push = true, refresh = false) => {
-      if (refresh) {
+      pendingRead?.abort();
+      if (refresh) waveforms.clear();
+      if (refresh || view === "astra" || activeView === "astra") {
+        const request = new AbortController();
+        pendingRead = request;
         setBusy(true);
-        context = await api(
-          `/projects/${encodeURIComponent(projectId)}/workspace-context`
-        );
+        try {
+          const fresh = await api(
+            `/projects/${encodeURIComponent(projectId)}/workspace-context?compact=true`,
+            { signal: request.signal }
+          );
+          if (request.signal.aborted) return;
+          context = fresh;
+        } catch (error) {
+          if (request.signal.aborted) return;
+          setBusy(false);
+          if (refresh) throw error;
+          toast("项目暂时无法刷新，已保留当前页面。请稍后重试。", "error");
+          return;
+        } finally {
+          if (pendingRead === request) pendingRead = null;
+        }
       }
       activeView = view;
       if (push) {
         const url = new URL(window.location.href);
         url.pathname = `/projects/${encodeURIComponent(projectId)}`;
         url.searchParams.set("view", view);
+        url.searchParams.delete("job");
+        url.hash = "";
         history.pushState({ view }, "", url);
       }
       render();
@@ -2974,6 +3228,9 @@
       window.scrollTo({ top: 0, behavior: "auto" });
     };
     const render = () => {
+      astra.leave();
+      waveformObserver?.disconnect();
+      main.querySelectorAll("audio").forEach((audio) => audio.pause());
       document.body.classList.remove("blind-page");
       const blindUrl = context.latest_listening?.review_url || null;
       renderNavigation({
@@ -2983,14 +3240,14 @@
         onWorkspaceView: (view) => navigate(view),
       });
       const view =
-        activeView === "named"
+        activeView === "astra" ? astra.view(context, navigate) : activeView === "named"
           ? namedView(context, navigate)
           : activeView === "plan"
             ? planView(context, navigate)
             : overviewView(context, navigate);
       main.replaceChildren(view);
       document.title = `${context.project.title} · ${
-        activeView === "named"
+        activeView === "astra" ? "Astra 听评" : activeView === "named"
           ? "具名复核"
           : activeView === "plan"
             ? "参考段计划"
@@ -2999,12 +3256,13 @@
       setBusy(false);
     };
     window.addEventListener("popstate", (event) => {
+      pendingRead?.abort();
       const view =
         event.state?.view ||
         new URLSearchParams(window.location.search).get("view") ||
         bootstrap.initial_view ||
         "overview";
-      if (["overview", "named", "plan"].includes(view)) {
+      if (["overview", "named", "plan", "astra"].includes(view)) {
         activeView = view;
         render();
       }
@@ -3012,479 +3270,597 @@
     render();
   }
 
+  // 两个片段使用相同的波形颜色；播放状态和听者选择相互独立。
   function blindPlayer(label) {
-    const audio = create("audio", { preload: "metadata" });
-    const canvas = create("canvas", {
-      className: "waveform",
-      role: "img",
-      "aria-label": `${label} 刺激音频波形`,
-    });
+    const audio = create("audio", { preload: "none", hidden: true });
+    const canvas = create("canvas", { className: "waveform", "aria-hidden": "true" });
     const playhead = create("span", { className: "playhead", "aria-hidden": "true" });
-    const wrap = create("div", { className: "waveform-wrap" }, [canvas, playhead]);
-    const playButton = create("button", {
-      className: "blind-button primary",
-      type: "button",
-      "aria-label": `播放 ${label}`,
-    }, [
-      create("span", { html: ICONS.play }),
-      create("span", { text: "播放" }),
-    ]);
-    const rewind = create("button", {
-      className: "blind-button",
-      type: "button",
-      text: "−5s",
-      "aria-label": `${label} 后退 5 秒`,
+    const seek = create("input", {
+      className: "blind-seek",
+      type: "range",
+      step: "0.01",
+      min: 0,
+      max: 1,
+      value: 0,
+      "aria-label": "定位片段 " + label,
     });
-    const forward = create("button", {
-      className: "blind-button",
+    const wrap = create("div", { className: "waveform-wrap" }, [canvas, playhead, seek]);
+    const playIcon = create("span", { html: ICONS.play });
+    const playLabel = create("span", { text: "播放" });
+    const toggle = create(
+      "button",
+      {
+        className: "blind-button primary",
+        type: "button",
+        "aria-label": "播放 " + label,
+      },
+      [playIcon, playLabel]
+    );
+    const startOver = create("button", {
+      className: "blind-button restart-clip",
       type: "button",
-      text: "+5s",
-      "aria-label": `${label} 前进 5 秒`,
+      text: "从头听",
+      "aria-label": "从头听 " + label,
     });
-    const time = create("span", { className: "timecode", text: "00:00 / 00:00" });
-    const card = create("section", { className: "blind-player" }, [
+    const time = create("span", { className: "timecode" });
+    const state = create("span", { className: "clip-state" });
+    const card = create("section", { className: "blind-player", "aria-label": "片段 " + label }, [
       create("header", { className: "blind-player-head" }, [
-        create("div", { className: "blind-label" }, [
-          create("span", { text: label }),
-          create("span", { text: `刺激 ${label}` }),
-        ]),
-        create("small", { text: "身份隐藏 · 响度按规则处理" }),
+        create("h2", { className: "blind-label" }, [create("span", { text: label }), state]),
+        time,
       ]),
       wrap,
       create("div", { className: "player-controls" }, [
-        playButton,
-        rewind,
-        forward,
-        time,
+        toggle,
+        startOver,
+        create("small", { text: "点波形定位" }),
       ]),
       audio,
     ]);
-    audio.hidden = true;
-    const update = () => {
-      const duration = Number.isFinite(audio.duration) ? audio.duration : 0;
-      const progress = duration ? Math.min(1, audio.currentTime / duration) : 0;
-      playhead.style.left = `${progress * 100}%`;
-      time.textContent = `${formatTime(audio.currentTime)} / ${formatTime(duration)}`;
-      const playing = !audio.paused && !audio.ended;
-      playButton.replaceChildren(
-        create("span", { html: playing ? ICONS.pause : ICONS.play }),
-        create("span", { text: playing ? "暂停" : "播放" })
-      );
-      playButton.setAttribute("aria-label", `${playing ? "暂停" : "播放"} ${label}`);
-    };
-    playButton.addEventListener("click", async () => {
-      try {
-        if (audio.paused) await audio.play();
-        else audio.pause();
-      } catch (error) {
-        toast(`无法播放音频：${error.message}`, "error");
+    const stamp = (seconds) => formatTime(seconds) + "." + (Math.floor(seconds * 10) % 10);
+    let length = 0;
+    let frame;
+    function update() {
+      const duration = Number.isFinite(audio.duration) ? audio.duration : length;
+      const t = Math.min(duration, Math.max(0, audio.currentTime));
+      const text = stamp(t) + " / " + stamp(duration);
+      if (time.textContent !== text) {
+        time.textContent = text;
+        seek.setAttribute("aria-valuetext", text);
       }
+      seek.max = duration || 1;
+      seek.value = t;
+      playhead.style.left = (duration ? (t / duration) * 100 : 0) + "%";
+    }
+    function animate() {
       update();
-    });
-    rewind.addEventListener("click", () => {
-      audio.currentTime = Math.max(0, audio.currentTime - 5);
-      update();
-    });
-    forward.addEventListener("click", () => {
-      audio.currentTime = Math.min(
-        Number.isFinite(audio.duration) ? audio.duration : audio.currentTime + 5,
-        audio.currentTime + 5
-      );
-      update();
-    });
-    wrap.addEventListener("click", (event) => {
-      if (!Number.isFinite(audio.duration)) return;
-      const bounds = wrap.getBoundingClientRect();
-      const ratio = Math.max(0, Math.min(1, (event.clientX - bounds.left) / bounds.width));
-      audio.currentTime = ratio * audio.duration;
-      update();
-    });
+      if (!audio.paused && !audio.ended) frame = requestAnimationFrame(animate);
+    }
+    function status() {
+      const playing = !audio.paused && !audio.ended;
+      card.classList.toggle("playing", playing);
+      state.textContent = audio.error
+        ? "音频不可用"
+        : playing
+          ? "正在播放"
+          : audio.ended
+            ? "已听完"
+            : audio.currentTime > 0
+              ? "已暂停"
+              : "待试听";
+      playLabel.textContent = playing ? "暂停" : "播放";
+      playIcon.innerHTML = playing ? ICONS.pause : ICONS.play;
+      toggle.setAttribute("aria-label", playLabel.textContent + " " + label);
+      cancelAnimationFrame(frame);
+      animate();
+    }
+    function load(clip) {
+      length = clip.clip_end_s - clip.clip_start_s;
+      audio.src = clip.media_url;
+      status();
+      drawWaveform(canvas, clip.media_url, {
+        color: "#528468",
+        errorColor: "#b5cabb",
+        dense: true,
+      });
+    }
+    for (const event of ["play", "pause", "ended", "loadedmetadata", "seeked", "error"]) {
+      audio.addEventListener(event, status);
+    }
     audio.addEventListener("timeupdate", update);
-    audio.addEventListener("loadedmetadata", update);
-    audio.addEventListener("play", update);
-    audio.addEventListener("pause", update);
-    audio.addEventListener("ended", update);
-    return { card, audio, canvas, update, label };
+    return { audio, card, load, toggle, startOver, seek, get length() { return length; } };
+  }
+
+  function blindGuide(summary, total) {
+    const lead = create("p");
+    const guide = create("details", { className: "blind-guide" });
+    const copy = create("div", { className: "guide-text" });
+    const add = (label, text) =>
+      copy.append(
+        create("p", {}, [create("strong", { text: label }), document.createTextNode(text)])
+      );
+    if (summary?.excerpt_pairs) {
+      const {
+        version_count: versions,
+        version_pairs: pairs,
+        excerpt_pairs: clips,
+        comparison_trials: trials,
+        calibration_trials: checks,
+      } = summary;
+      const complete = pairs === (versions * (versions - 1)) / 2;
+      const intro =
+        versions +
+        " 个候选版本" +
+        (complete && versions > 2 && pairs === clips ? "两两配对" : "，共选出 " + clips + " 对片段");
+      const repeated = trials === 2 * clips;
+      const compare = repeated
+        ? "每对听两遍，第二遍交换 A、B，共 " + trials + " 组"
+        : "共 " + trials + " 组片段对比";
+      lead.textContent = intro + "。" + compare + (checks ? "，另有 " + checks + " 组校准。" : "。");
+    } else {
+      lead.textContent = "这一轮共 " + total + " 组。A、B 只表示当前两段，换组后可能交换位置。";
+    }
+    add(
+      "在比什么",
+      "从项目里的候选录音中，按歌曲进度截取旋律、节奏或强弱差异明显的两段，匹配响度后试听。歌词有时对不上，难以比较就选「无法判断」。"
+    );
+    add(
+      "为什么换位置",
+      "换位复听能减少先后顺序的影响。两遍都能判断时，选中同一版才算它胜出，偏好不同或有一次平手都算平手。「无法判断」会跳过这一遍，两遍都跳过就不计这对。"
+    );
+    if (summary?.calibration_trials !== 0) {
+      add(
+        "校准听什么",
+        "有两组会重复同一段录音，其中一组只改音量。两组都选「平手」，这轮偏好才会计入复核。校准本身不参与版本比较。"
+      );
+    }
+    add(
+      "结果怎么用",
+      "你选的版本和原因会作为复核时的听感依据。没勾选原因时，按整体偏好记录。最终发布哪一版，仍由你决定。"
+    );
+    guide.append(create("summary", { text: "这轮怎么比" }), copy);
+    return { lead, guide };
+  }
+
+  function blindFailure(failures = []) {
+    const same = failures.includes("A-vs-A probe was not rated tie");
+    const level = failures.includes("loudness-variant calibration probe was not rated tie");
+    if (same && level)
+      return "相同录音和只差音量的两组都没选「平手」。再听时，留意唱法和编曲有没有变化。";
+    if (same) return "相同录音的对比没有选「平手」。音乐内容相同时，两段可以打平。";
+    if (level) return "只改变音量的对比没有选「平手」。请保持设备音量不变，再听唱法和伴奏。";
+    if (failures.some((x) => x.startsWith("missing response")))
+      return "还有没选的片段，请补齐后再提交。";
+    return "请检查每组是否都已作答，再提交这一轮。";
   }
 
   async function bootBlind() {
     document.body.classList.add("blind-page");
     const sessionId = bootstrap.session_id;
-    const data = await api(
-      `/listening-sessions/${encodeURIComponent(sessionId)}`
-    );
-    const project = {
-      id: data.project_id,
-      title: "盲听进行中",
-    };
+    const data = await api("/listening-sessions/" + encodeURIComponent(sessionId));
+    const total = data.trials.length;
+    const completed = data.review_status?.valid;
+    const empty = !total || data.round_summary?.comparison_trials === 0;
+    const overviewUrl = "/projects/" + encodeURIComponent(data.project_id);
     renderNavigation({
       active: "blind",
-      project,
+      project: { id: data.project_id, title: "匿名盲听" },
       blindUrl: data.review_url,
     });
-    if (data.review_status?.valid) {
+    const kicker = create("p", { className: "page-kicker", text: "匿名盲听" });
+    function finished() {
       main.replaceChildren(
         create("div", { className: "blind-workspace blind-complete" }, [
-          create("p", { className: "page-kicker", text: "BLIND ROUND COMPLETE" }),
-          create("h1", { text: "本轮匿名盲听已完成" }),
+          kicker,
+          create("h1", { text: empty ? "暂时没有可比较的片段" : "这轮盲听已完成" }),
           create("p", {
-            text:
-              "位置交换与校准探针已经通过，听感证据已写入本地数据库。候选身份仍保持隐藏。",
+            text: empty
+              ? "需要至少两个有可比片段的版本。返回总览，检查录音和分析结果后再试。"
+              : "本轮听感已保存，可在项目中核对创作要求和录音质量。最终选哪一版，由你决定。",
           }),
           create("a", {
             className: "blind-button primary",
-            href: data.project_url,
-            text: "进入具名复核",
+            href: empty ? overviewUrl : data.project_url,
+            text: empty ? "返回项目总览" : "进入具名复核",
           }),
         ])
       );
       setBusy(false);
-      return;
     }
-    if (!data.trials.length) {
-      main.replaceChildren(
-        create("div", { className: "blind-workspace blind-complete" }, [
-          create("p", { className: "page-kicker", text: "BLIND ROUND UNAVAILABLE" }),
-          create("h1", { text: "本轮没有可比较的真实片段" }),
-          create("p", {
-            text:
-              "至少需要两个带本地音频、且分析产生可比差异热点的候选。这个空轮次不会被视为有效证据。",
-          }),
-          create("a", {
-            className: "blind-button primary",
-            href: `/projects/${encodeURIComponent(data.project_id)}`,
-            text: "返回项目总览",
-          }),
-        ])
-      );
-      setBusy(false);
-      return;
-    }
-    const storageKey = `song-eval:blind:${sessionId}`;
-    let stored = {};
+    if (completed || empty) return finished();
+
+    const storageKey = "song-eval:blind:" + sessionId;
+    let stored;
     try {
-      stored = JSON.parse(sessionStorage.getItem(storageKey) || "{}");
+      stored = JSON.parse(sessionStorage.getItem(storageKey)) || {};
     } catch {
       stored = {};
     }
-    const responses = data.trials.map((trial) => ({
-      trial_id: trial.trial_id,
-      outcome: stored[trial.trial_id]?.outcome || null,
-      reason_tags: Array.isArray(stored[trial.trial_id]?.reason_tags)
-        ? stored[trial.trial_id].reason_tags
-        : [],
-      comment: stored[trial.trial_id]?.comment || "",
-    }));
+    const responses = data.trials.map(({ trial_id }) => {
+      const draft = stored[trial_id] || {};
+      return {
+        trial_id,
+        outcome: draft.outcome || null,
+        reason_tags: Array.isArray(draft.reason_tags) ? draft.reason_tags : [],
+        comment: draft.comment || "",
+      };
+    });
     const storedCurrent = Number(stored.__current);
     let current = Number.isFinite(storedCurrent)
-      ? Math.max(0, Math.min(data.trials.length - 1, Math.floor(storedCurrent)))
+      ? Math.min(total - 1, Math.max(0, Math.floor(storedCurrent)))
       : 0;
-    let activeSide = "left";
-    let submitted = false;
-    const left = blindPlayer("A");
-    const right = blindPlayer("B");
-    const title = create("h1", { text: "匿名盲听工作台" });
-    const subtitle = create("p", {
-      text: "候选身份、原始顺序、探针类型、谱系和完整时长均已隐藏。",
-    });
+    let busy = false;
+    const status = create("div", { className: "blind-status", role: "status" });
+    function save() {
+      const values = Object.fromEntries(responses.map(({ trial_id, ...item }) => [trial_id, item]));
+      try {
+        sessionStorage.setItem(storageKey, JSON.stringify({ ...values, __current: current }));
+      } catch {
+        status.textContent = "此浏览器不能暂存，离开前请提交。";
+      }
+    }
+
+    const a = blindPlayer("A"),
+      b = blindPlayer("B");
+    const sequenceButton = create("button", { type: "button", className: "blind-button play-pair" });
+    let active = a,
+      sequence = false,
+      playbackToken = 0;
+    function setSequence(value) {
+      sequence = value;
+      sequenceButton.replaceChildren(
+        create("span", { html: value ? ICONS.pause : ICONS.play }),
+        value ? "停止连听" : "连听 A → B"
+      );
+    }
+    function stop() {
+      playbackToken++;
+      setSequence(false);
+      a.audio.pause();
+      b.audio.pause();
+    }
+    function activate(side) {
+      active = side;
+      for (const p of [a, b]) p.card.classList.toggle("active", p === side);
+    }
+    async function play(side, restart = false, both = false) {
+      const pause = !restart && !side.audio.paused;
+      stop();
+      activate(side);
+      if (pause) return;
+      const token = playbackToken;
+      if (restart || side.audio.ended) side.audio.currentTime = 0;
+      setSequence(both);
+      try {
+        await side.audio.play();
+      } catch {
+        if (token !== playbackToken) return;
+        stop();
+        toast("这个片段暂时无法播放，请检查本地音频后重试。", "error");
+      }
+    }
+    setSequence(false);
+    sequenceButton.addEventListener("click", () => (sequence ? stop() : play(a, true, true)));
+    for (const side of [a, b]) {
+      const other = side === a ? b : a;
+      side.toggle.addEventListener("click", () => play(side));
+      side.startOver.addEventListener("click", () => play(side, true));
+      side.seek.addEventListener("input", () => {
+        if (active !== side) stop();
+        activate(side);
+        side.audio.currentTime = Number(side.seek.value);
+      });
+      side.audio.addEventListener("play", () => other.audio.pause());
+      side.audio.addEventListener("ended", () => {
+        if (!sequence || active !== side) return;
+        if (side === a) play(b, true, true);
+        else setSequence(false);
+      });
+      side.audio.addEventListener("error", () => {
+        if (active === side) setSequence(false);
+      });
+    }
+    window.addEventListener("pagehide", stop);
+
     const progressLabel = create("strong");
-    const progressBar = create("span");
+    const completedLabel = create("span");
+    const currentLabel = create("span", { className: "blind-current" });
+    const stepper = create("div", {
+      className: "blind-steps",
+      role: "group",
+      "aria-label": "跳到指定组",
+    });
     const progress = create("div", { className: "blind-progress" }, [
-      progressLabel,
-      create("div", { className: "blind-progress-track" }, [progressBar]),
+      create("div", { className: "blind-count" }, [progressLabel, completedLabel]),
+      stepper,
     ]);
-    const outcomeRoot = create("div", { className: "outcome-grid" });
-    const reasonRoot = create("div", { className: "reason-grid" });
-    const notes = create("textarea", {
-      className: "blind-textarea",
-      maxlength: "2000",
-      placeholder: "可选：记录具体听感和时间位置。不要猜测版本或生成参数。",
-      "aria-label": "当前对比的听感备注",
-    });
-    const status = create("div", {
-      className: "blind-status",
-      role: "status",
-    });
     const previous = create("button", {
       className: "blind-button",
       type: "button",
-      html: `${ICONS.back}<span>上一组</span>`,
+      html: ICONS.back + "上一组",
     });
     const next = create("button", {
       className: "blind-button",
       type: "button",
-      html: `<span>下一组</span>${ICONS.forward}`,
+      html: "下一组" + ICONS.forward,
     });
     const submit = create("button", {
       className: "blind-button primary",
       type: "button",
       text: "提交整轮结果",
     });
-    const save = () => {
-      const payload = Object.fromEntries(
-        responses.map((item) => [
-          item.trial_id,
-          {
-            outcome: item.outcome,
-            reason_tags: item.reason_tags,
-            comment: item.comment,
-          },
-        ])
-      );
-      payload.__current = current;
-      sessionStorage.setItem(storageKey, JSON.stringify(payload));
-    };
-    const pauseAll = () => {
-      left.audio.pause();
-      right.audio.pause();
-    };
-    const setActive = (side) => {
-      activeSide = side;
-      left.card.classList.toggle("active", side === "left");
-      right.card.classList.toggle("active", side === "right");
-    };
-    const renderTrial = (reloadAudio = true) => {
-      const trial = data.trials[current];
-      const response = responses[current];
-      progressLabel.textContent = `对比 ${current + 1} / ${data.trials.length}`;
-      const completed = responses.filter((item) => item.outcome).length;
-      progressBar.style.width = `${(completed / data.trials.length) * 100}%`;
-      if (reloadAudio) {
-        pauseAll();
-        left.audio.src = trial.left.media_url;
-        right.audio.src = trial.right.media_url;
-        left.audio.load();
-        right.audio.load();
-        left.canvas.setAttribute("aria-label", "正在读取刺激 A 的真实波形");
-        right.canvas.setAttribute("aria-label", "正在读取刺激 B 的真实波形");
-        requestAnimationFrame(() => {
-          drawWaveform(left.canvas, trial.left.media_url, {
-            color: "rgba(109,155,255,.78)",
-            errorColor: "rgba(255,255,255,.15)",
-            dense: true,
-          });
-          drawWaveform(right.canvas, trial.right.media_url, {
-            color: "rgba(183,190,205,.68)",
-            errorColor: "rgba(255,255,255,.15)",
-            dense: true,
-          });
-        });
-      }
-      outcomeRoot.replaceChildren();
-      [
-        ["a", "A 更符合"],
-        ["b", "B 更符合"],
-        ["tie", "听不出差别"],
-        ["n/a", "无法判断"],
-      ].forEach(([value, label]) => {
-        outcomeRoot.append(
-          create("button", {
-            className: `outcome-button${response.outcome === value ? " selected" : ""}`,
-            type: "button",
-            text: label,
-            "aria-pressed": response.outcome === value ? "true" : "false",
-            on: {
-              click: () => {
-                response.outcome = value;
-                status.textContent = "";
-                save();
-                renderTrial(false);
-              },
+    const notice = create("div", { className: "blind-notice", role: "status", hidden: true });
+    function showFailure(failures, prior = false) {
+      const label = prior ? "上次盲听未计入复核" : "本轮暂未计入复核";
+      notice.hidden = false;
+      notice.replaceChildren(
+        create("strong", { text: label }),
+        create("span", { text: blindFailure(failures) }),
+        create("button", {
+          type: "button",
+          text: "知道了",
+          on: {
+            click: () => {
+              notice.hidden = true;
             },
-          })
+          },
+        })
+      );
+      submit.textContent = "重新提交本轮";
+    }
+    if (data.review_status?.submitted) showFailure(data.review_status.failures, true);
+    const outcomes = create("div", {
+      className: "outcome-grid",
+      role: "group",
+      "aria-label": "选择本组听感",
+    });
+    const reasons = create("div", { className: "reason-grid" });
+    const notes = create("textarea", {
+      className: "blind-textarea",
+      maxLength: 2000,
+      placeholder: "例如，A 的尾音更轻，B 的伴奏盖住了人声。",
+      "aria-label": "当前对比的听感备注",
+    });
+    function updateSelection() {
+      const done = responses.filter((r) => r.outcome).length;
+      completedLabel.textContent = "已选 " + done + " / " + total;
+      progressLabel.textContent = "第 " + (current + 1) + " 组";
+      currentLabel.textContent = current + 1 + " / " + total;
+      const first = Math.max(0, Math.min(current - 3, total - 8));
+      const indices = Array.from({ length: Math.min(8, total) }, (_, i) => i + first);
+      // 大型项目一次只显示附近八组，草稿与提交始终按试题 ID 对应。
+      if (stepper.dataset.first !== String(first)) {
+        stepper.dataset.first = first;
+        stepper.replaceChildren(
+          ...indices.map((i) =>
+            create("button", {
+              type: "button",
+              text: String(i + 1),
+              on: { click: () => go(i) },
+            })
+          )
+        );
+      }
+      indices.forEach((i, j) => {
+        const button = stepper.children[j];
+        button.classList.toggle("answered", !!responses[i].outcome);
+        button.setAttribute("aria-current", i === current ? "step" : "false");
+        button.setAttribute(
+          "aria-label",
+          "第 " + (i + 1) + " 组，" + (responses[i].outcome ? "已选" : "待选")
         );
       });
-      reasonRoot.replaceChildren();
-      data.reason_tags.forEach((tag) => {
-        const input = create("input", {
-          type: "checkbox",
-          value: tag,
-          checked: response.reason_tags.includes(tag),
-        });
-        input.addEventListener("change", () => {
-          response.reason_tags = [...reasonRoot.querySelectorAll("input:checked")].map(
-            (node) => node.value
-          );
-          save();
-        });
-        reasonRoot.append(
-          create("label", { className: "reason-check" }, [
-            input,
-            create("span", { text: REASON_LABELS[tag] || tag }),
-          ])
-        );
-      });
-      notes.value = response.comment;
+      for (const item of outcomes.children) {
+        const selected = responses[current].outcome === item.dataset.value;
+        item.classList.toggle("selected", selected);
+        item.setAttribute("aria-pressed", String(selected));
+      }
       previous.disabled = current === 0;
-      next.disabled = current === data.trials.length - 1;
-      setActive(activeSide);
-    };
+      next.disabled = current === total - 1;
+    }
+    function choose(value) {
+      if (busy) return;
+      responses[current].outcome = value;
+      status.textContent = "";
+      save();
+      updateSelection();
+    }
+    for (const [value, label, hint] of [
+      ["a", "更喜欢 A", "更想保留 A 的处理"],
+      ["b", "更喜欢 B", "更想保留 B 的处理"],
+      ["tie", "平手", "一样、只差音量或没有偏好"],
+      ["n/a", "无法判断", "片段太短，或两段对不上"],
+    ]) {
+      outcomes.append(
+        create(
+          "button",
+          {
+            className: "outcome-button",
+            type: "button",
+            dataset: { value },
+            "aria-label": label,
+            "aria-description": hint,
+            on: { click: () => choose(value) },
+          },
+          [create("strong", { text: label }), create("small", { text: hint })]
+        )
+      );
+    }
+    for (const tag of data.reason_tags) {
+      const input = create("input", { type: "checkbox", value: tag });
+      input.addEventListener("change", () => {
+        responses[current].reason_tags = Array.from(
+          reasons.querySelectorAll("input:checked"),
+          (el) => el.value
+        );
+        save();
+      });
+      reasons.append(
+        create("label", { className: "reason-check" }, [input, REASON_LABELS[tag] || tag])
+      );
+    }
     notes.addEventListener("input", () => {
       responses[current].comment = notes.value;
       save();
     });
-    previous.addEventListener("click", () => {
-      responses[current].comment = notes.value;
-      current = Math.max(0, current - 1);
+    function renderTrial() {
+      stop();
+      active = a;
+      a.card.classList.remove("active");
+      b.card.classList.remove("active");
+      const trial = data.trials[current];
+      a.load(trial.left);
+      b.load(trial.right);
+      for (const input of reasons.querySelectorAll("input")) {
+        input.checked = responses[current].reason_tags.includes(input.value);
+      }
+      notes.value = responses[current].comment;
+      updateSelection();
+    }
+    function go(index) {
+      if (busy || index === current || index < 0 || index >= total) return;
+      current = index;
+      status.textContent = "";
       save();
       renderTrial();
-    });
-    next.addEventListener("click", () => {
-      responses[current].comment = notes.value;
-      current = Math.min(data.trials.length - 1, current + 1);
-      save();
-      renderTrial();
-    });
-    submit.addEventListener("click", async () => {
-      if (submitted) {
-        window.location.href = data.project_url;
-        return;
-      }
-      responses[current].comment = notes.value;
-      const missing = responses.findIndex((item) => !item.outcome);
-      if (missing >= 0) {
-        current = missing;
-        status.className = "blind-status error";
-        status.textContent = `还有未完成的对比，已跳转到第 ${missing + 1} 组。`;
-        save();
-        renderTrial();
-        return;
-      }
-      status.className = "blind-status";
-      status.textContent = "正在提交并校验位置交换与校准探针…";
-      submit.disabled = true;
-      try {
-        const result = await api(data.response_url, {
-          method: "POST",
-          body: JSON.stringify({
-            responses: responses.map((item) => ({
-              trial_id: item.trial_id,
-              outcome: item.outcome,
-              reason_tags: item.reason_tags,
-              comment: item.comment || null,
-            })),
-          }),
-        });
-        if (result.valid) {
-          sessionStorage.removeItem(storageKey);
-          status.className = "blind-status success";
-          status.textContent = "整轮校验通过，听感证据已保存。";
-          submit.textContent = "返回项目复核";
-          submit.disabled = false;
-          submitted = true;
-        } else {
-          status.className = "blind-status error";
-          status.textContent = `本轮未通过：${(result.failures || []).join("；")}`;
-          submit.disabled = false;
-        }
-      } catch (error) {
-        status.className = "blind-status error";
-        status.textContent = `提交失败：${error.message}`;
-        submit.disabled = false;
-      }
-    });
+      if (cue.getBoundingClientRect().top < 60) cue.scrollIntoView({ block: "start" });
+    }
+    previous.addEventListener("click", () => go(current - 1));
+    next.addEventListener("click", () => go(current + 1));
+
+    const { lead, guide } = blindGuide(data.round_summary, total);
+    const cue = create("div", { className: "blind-cue" }, [
+      create("span", { text: "A、B 只代表本组片段。保持音量不变，听唱法、旋律和编曲。" }),
+      sequenceButton,
+      guide,
+    ]);
+    const players = create("div", { className: "blind-players" }, [a.card, b.card]);
+    const panelHead = (title, help) =>
+      create("header", { className: "judgment-head" }, [
+        create("strong", { text: title }),
+        create("small", { text: help }),
+      ]);
     const workspace = create("div", { className: "blind-workspace" }, [
       create("header", { className: "blind-head" }, [
-        create("div", {}, [title, subtitle]),
+        create("div", { className: "blind-intro" }, [
+          kicker,
+          create("h1", { text: "你更想留下哪一段？" }),
+          lead,
+        ]),
         progress,
       ]),
-      create("div", { className: "blind-notice" }, [
-        create("span", {}, [
-          create("strong", { text: "身份隐藏" }),
-          " · 响度已按规则处理 · 波形由当前刺激音频生成",
-        ]),
-        create("span", {
-          text: "请使用同一设备和系统音量；若内容一致而仅响度不同，请选“听不出差别”",
-        }),
-      ]),
-      create("div", { className: "blind-players" }, [left.card, right.card]),
-      create("div", { className: "judgment-grid" }, [
-        create("section", { className: "judgment-panel" }, [
-          create("header", { className: "judgment-head" }, [
-            create("strong", { text: "当前判断" }),
-            create("small", { text: "必须选择一项" }),
-          ]),
-          outcomeRoot,
-          create("header", { className: "judgment-head" }, [
-            create("strong", { text: "听辨依据" }),
-            create("small", { text: "可多选，也可以不选" }),
-          ]),
-          reasonRoot,
-        ]),
-        create("section", { className: "judgment-panel" }, [
-          create("header", { className: "judgment-head" }, [
-            create("strong", { text: "听感备注" }),
-            create("small", { text: "最多 2000 字" }),
-          ]),
-          create("div", { className: "blind-notes" }, [notes]),
+      notice,
+      cue,
+      players,
+      create("section", { className: "judgment-panel" }, [
+        panelHead("这一组的选择", "单选"),
+        outcomes,
+        create("div", { className: "judgment-grid" }, [
+          create("div", {}, [panelHead("哪些地方影响了你？", "可多选，也可以跳过"), reasons]),
+          create("div", { className: "blind-notes" }, [panelHead("听感备注", "选填"), notes]),
         ]),
       ]),
     ]);
     const footer = create("footer", { className: "blind-footer" }, [
-      create("div", { className: "blind-footer-nav" }, [previous, next]),
-      create("div", { className: "shortcut-help" }, [
-        create("div", { text: "Space 播放 / 暂停 · L 选 A · N 选 B" }),
-        create("div", { text: "A / B 选择结果 · ← / → 跳转 5 秒" }),
+      create("div", { className: "blind-footer-inner" }, [
+        create("div", { className: "blind-footer-nav" }, [previous, currentLabel, next]),
+        create("div", {
+          className: "shortcut-help",
+          text: "空格 播放或暂停　 L / N 切换片段　 A / B 选择偏好　 ← / → 跳 5 秒",
+        }),
+        status,
+        submit,
       ]),
-      status,
-      create("div", { className: "blind-footer-actions" }, [submit]),
     ]);
     main.replaceChildren(workspace, footer);
-    left.card.addEventListener("click", () => setActive("left"));
-    right.card.addEventListener("click", () => setActive("right"));
-    document.addEventListener("keydown", (event) => {
+    submit.addEventListener("click", async () => {
+      if (busy) return;
+      const missing = responses.findIndex((item) => !item.outcome);
+      if (missing >= 0) {
+        go(missing);
+        status.textContent = "第 " + (missing + 1) + " 组还没选，请听完再提交。";
+        return;
+      }
+      stop();
+      busy = true;
+      workspace.inert = true;
+      previous.disabled = next.disabled = submit.disabled = true;
+      status.textContent = "正在保存这一轮…";
+      try {
+        const result = await api(data.response_url, {
+          method: "POST",
+          body: JSON.stringify({
+            responses: responses.map((r) => ({ ...r, comment: r.comment || null })),
+          }),
+        });
+        if (result.valid) {
+          try {
+            sessionStorage.removeItem(storageKey);
+          } catch {}
+          document.removeEventListener("keydown", shortcut);
+          finished();
+          main.querySelector("h1")?.scrollIntoView({ block: "center" });
+          return;
+        }
+        showFailure(result.failures);
+        status.textContent = "本轮尚未计入，请看上方说明。";
+        notice.scrollIntoView({ block: "center" });
+      } catch (error) {
+        status.textContent = "提交失败，请稍后再试。";
+        if (error.message.includes("already has a valid review")) {
+          status.textContent = "这轮已在其他页面提交，请刷新查看。";
+        }
+      } finally {
+        workspace.inert = false;
+        busy = false;
+        submit.disabled = false;
+        updateSelection();
+      }
+    });
+    function shortcut(event) {
       if (
+        busy ||
+        event.defaultPrevented ||
         event.isComposing ||
         event.ctrlKey ||
         event.metaKey ||
         event.altKey ||
-        event.shiftKey
-      ) {
+        event.shiftKey ||
+        event.target.closest?.("input,textarea,select,[contenteditable=true]") ||
+        (event.key === " " && event.target.closest?.("button,a[href],summary"))
+      )
         return;
-      }
-      const target = event.target;
-      if (
-        target instanceof HTMLInputElement ||
-        target instanceof HTMLTextAreaElement ||
-        target instanceof HTMLSelectElement ||
-        (event.key === " " &&
-          target instanceof HTMLElement &&
-          target.closest("button, a[href]"))
-      ) {
-        return;
-      }
-      const active = activeSide === "left" ? left : right;
-      if (event.key === " ") {
-        event.preventDefault();
-        if (active.audio.paused) {
-          active.audio.play().catch((error) => {
-            toast(`无法播放音频：${error.message}`, "error");
-          });
+      switch (event.key.toLowerCase()) {
+        case " ":
+          play(active);
+          break;
+        case "arrowleft":
+        case "arrowright":
+          active.audio.currentTime = Math.max(
+            0,
+            Math.min(
+              active.audio.duration || active.length,
+              active.audio.currentTime + (event.key === "ArrowLeft" ? -5 : 5)
+            )
+          );
+          break;
+        case "l":
+        case "n": {
+          const target = event.key.toLowerCase() === "l" ? a : b;
+          if (target !== active && !active.audio.paused) play(target);
+          else activate(target);
+          break;
         }
-        else active.audio.pause();
-      } else if (event.key === "ArrowLeft") {
-        event.preventDefault();
-        active.audio.currentTime = Math.max(0, active.audio.currentTime - 5);
-      } else if (event.key === "ArrowRight") {
-        event.preventDefault();
-        active.audio.currentTime = Math.min(
-          Number.isFinite(active.audio.duration) ? active.audio.duration : Infinity,
-          active.audio.currentTime + 5
-        );
-      } else if (event.key.toLowerCase() === "l") {
-        setActive("left");
-      } else if (event.key.toLowerCase() === "n") {
-        setActive("right");
-      } else if (event.key.toLowerCase() === "a") {
-        responses[current].outcome = "a";
-        save();
-        renderTrial(false);
-      } else if (event.key.toLowerCase() === "b") {
-        responses[current].outcome = "b";
-        save();
-        renderTrial(false);
+        case "a":
+        case "b":
+          choose(event.key.toLowerCase());
+          break;
+        default:
+          return;
       }
-    });
+      event.preventDefault();
+    }
+    document.addEventListener("keydown", shortcut);
     renderTrial();
     setBusy(false);
   }

@@ -8,8 +8,10 @@ import html
 import json
 import logging
 import os
+import re
 import secrets
 import shutil
+import subprocess
 import tempfile
 import threading
 import uuid
@@ -19,18 +21,20 @@ from typing import Annotated, Literal
 from urllib.parse import urlparse
 
 import httpx
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import (
     FileResponse,
     HTMLResponse,
     JSONResponse,
     PlainTextResponse,
+    Response,
 )
 from pydantic import BaseModel, Field, field_validator
 
-from . import __version__
+from . import __version__, astra_jobs, note_trace, overture, part_audio
 from .analyzer import ProjectAnalyzer
+from .astra import AstraError
 from .audio import audio_identity
 from .db import Database
 from .enums import Axis, PreservationIntent
@@ -57,11 +61,12 @@ from .listening import (
     BlindBundle,
     build_blind_session,
     build_listening_review,
-    materialize_blind_media,
     merge_project_reviews,
+    prepare_blind_media,
 )
 from .llm import DeterministicNarrator, OpenAICompatibleNarrator
 from .lyrics import confirm_burden_lyric_defect
+from .media_cache import FileVersion
 from .migration import recommend_suno_workflow
 from .models import (
     AxisThreshold,
@@ -86,13 +91,26 @@ from .reference_workflow import (
     registered_directive_target_id,
 )
 from .reporting import render_markdown
-from .util import expand_path, project_key
+from .util import expand_path, project_key, slugify
+from .waveform import read_waveform
+from .web_response import asset, private_html, private_json
 
 logger = logging.getLogger(__name__)
 
 WEB_ROOT = Path(__file__).with_name("web")
 WEB_ASSETS = {
     "app.css": "text/css; charset=utf-8",
+    "astra.js": "text/javascript; charset=utf-8",
+    "astra.css": "text/css; charset=utf-8",
+    "studio.js": "text/javascript; charset=utf-8",
+    "studio.css": "text/css; charset=utf-8",
+    "notation.js": "text/javascript; charset=utf-8",
+    "parts.js": "text/javascript; charset=utf-8",
+    "mix.js": "text/javascript; charset=utf-8",
+    "separation.js": "text/javascript; charset=utf-8",
+    "separation.css": "text/css; charset=utf-8",
+    "stems.js": "text/javascript; charset=utf-8",
+    "notation.css": "text/css; charset=utf-8",
     "app.js": "text/javascript; charset=utf-8",
     "icon.svg": "image/svg+xml",
 }
@@ -193,6 +211,14 @@ class SecurityHeadersMiddleware:
         async def secured_send(message):
             if message["type"] == "http.response.start":
                 headers = list(message.get("headers", ()))
+                # 仅在发送时隐藏盲听文件的标识，仍允许 FileResponse 处理 If-Range。
+                route = getattr(scope.get("route"), "path", "")
+                if route.startswith("/listening-media/"):
+                    headers = [
+                        (k, v)
+                        for k, v in headers
+                        if k.lower() not in {b"last-modified", b"etag"}
+                    ]
                 present = {key.lower() for key, _ in headers}
                 defaults = {
                     b"cache-control": b"no-store",
@@ -261,29 +287,62 @@ def _configured_secret(
 
 
 def _render_ui_shell(
+    request: Request,
     *,
     page: Literal["projects", "workspace", "blind"],
     page_title: str,
     project_id: str | None = None,
     session_id: str | None = None,
     initial_view: Literal["overview", "named", "plan"] | None = None,
-) -> str:
+    workspace: dict | None = None,
+) -> Response:
     bootstrap = {
         "page": page,
         "project_id": project_id,
         "session_id": session_id,
         "initial_view": initial_view,
     }
+    if page == "projects":
+        bootstrap["overture"] = overture.SCORE
+    elif page == "workspace" and workspace is not None:
+        bootstrap["workspace"] = workspace
+    # 项目名和歌词可能含有 HTML 注释、标签或模板占位符。
     serialized = json.dumps(
         bootstrap,
         ensure_ascii=False,
         separators=(",", ":"),
-    ).replace("</", "<\\/")
-    template = (WEB_ROOT / "index.html").read_text(encoding="utf-8")
-    return template.replace("__PAGE_TITLE__", html.escape(page_title)).replace(
-        "__BOOTSTRAP__",
-        serialized,
+        allow_nan=False,
+    ).replace("<", "\\u003c")
+    template = asset(FileVersion.read(WEB_ROOT / "index.html")).raw.decode("utf-8")
+    # 首页仅需小序，盲听不需要具名乐谱、听评或制作工具。
+    omitted = set()
+    if page != "workspace":
+        omitted.update(("astra.css", "astra.js", "parts.js", "mix.js", "studio.js"))
+    if page != "workspace" or not part_audio.local_enabled():
+        omitted.update(("separation.js", "separation.css"))
+    if page == "blind":
+        omitted.update(("notation.css", "notation.js"))
+
+    def versioned(match: re.Match) -> str:
+        name = match[1]
+        if name in omitted:
+            return ""
+        if name not in WEB_ASSETS:
+            raise ValueError("unknown interface asset")
+        version = asset(FileVersion.read(WEB_ROOT / name)).version
+        return match[0].replace(f'/ui/{name}"', f'/ui/{name}?v={version}"')
+
+    template = re.sub(
+        r'^.*"/ui/([a-z]+\.[a-z]+)".*$', versioned, template, flags=re.MULTILINE
     )
+    slots = {"__PAGE_TITLE__": html.escape(page_title), "__BOOTSTRAP__": serialized}
+    markup = re.sub(r"__PAGE_TITLE__|__BOOTSTRAP__", lambda m: slots[m[0]], template)
+    return private_html(request, markup)
+
+
+class SeparationWindow(BaseModel, extra="forbid"):
+    start_s: float = Field(ge=0, strict=True, allow_inf_nan=False)
+    end_s: float = Field(gt=0, strict=True, allow_inf_nan=False)
 
 
 class SunoFetchRequest(BaseModel):
@@ -513,6 +572,7 @@ def create_app(
         intake_media_root,
         *(Path(root).expanduser().resolve() for root in library_roots),
     )
+    studio = astra_jobs.Studio(database, trusted_media_roots)
     intake_store = IntakeJobStore(resolved_db_path)
     intake_service = IntakeService(
         resolved_db_path,
@@ -537,10 +597,12 @@ def create_app(
             remove_orphan_upload_staging(intake_store, upload_root)
         except OSError:
             logger.exception("unable to remove orphan upload staging at startup")
+        studio.recover()
         intake_worker.start()
         try:
             yield
         finally:
+            studio.stop()
             intake_worker.stop()
             database.close()
 
@@ -549,6 +611,12 @@ def create_app(
         version=__version__,
         lifespan=lifespan,
     )
+    app.include_router(astra_jobs.router(studio))
+
+    @app.exception_handler(AstraError)
+    async def studio_error(_: Request, exc: AstraError):
+        return JSONResponse(status_code=422, content={"detail": str(exc)})
+
     app.add_middleware(
         RequestBodyLimitMiddleware,
         default_limit_bytes=8 * 1024 * 1024,
@@ -842,15 +910,8 @@ def create_app(
             "ending_completeness",
             "overall_preference",
         ]
-        matching_reviews = [
-            item
-            for item in database.list(ListeningReviewRecord, record.project_id)
-            if item.session_id == record.id
-        ]
-        latest_review = (
-            max(matching_reviews, key=lambda item: item.created_at)
-            if matching_reviews
-            else None
+        latest_review = database.latest(
+            ListeningReviewRecord, record.project_id, session_id=record.id
         )
         has_real_trials = any(
             trial.probe_type == "real" for trial in record.session.trials
@@ -913,7 +974,7 @@ def create_app(
             )
         return brief
 
-    def workspace_payload(project_id: str) -> dict:
+    def workspace_payload(project_id: str, *, compact: bool = False) -> dict:
         try:
             manifest = database.export_manifest(project_id)
         except KeyError as error:
@@ -923,12 +984,7 @@ def create_app(
         event_by_id = {item.id: item for item in manifest.generation_events}
         brief_by_id = {item.id: item for item in manifest.briefs}
         artifact_by_id = {item.id: item for item in manifest.artifacts}
-        report_records = database.list(StoredAnalysisReport, project_id)
-        latest_report_record = (
-            max(report_records, key=lambda item: item.created_at)
-            if report_records
-            else None
-        )
+        latest_report_record = database.latest(StoredAnalysisReport, project_id)
         latest_report = (
             latest_report_record.report if latest_report_record is not None else None
         )
@@ -942,43 +998,40 @@ def create_app(
             if latest_report is not None
             else {}
         )
-        review_records = database.list(StoredProjectReview, project_id)
-        latest_review = (
-            max(review_records, key=lambda item: item.created_at)
-            if review_records
-            else None
-        )
-        policy_records = database.list(ProjectDecisionPolicy, project_id)
-        latest_policy = (
-            max(policy_records, key=lambda item: item.created_at)
-            if policy_records
-            else None
-        )
-        release_decisions = database.list(StoredReleaseDecision, project_id)
-        latest_release_decision = (
-            max(release_decisions, key=lambda item: item.created_at)
-            if release_decisions
-            else None
-        )
-        listening_records = database.list(StoredListeningBundle, project_id)
-        latest_listening = (
-            max(listening_records, key=lambda item: item.created_at)
-            if listening_records
-            else None
-        )
-        listening_reviews = database.list(ListeningReviewRecord, project_id)
-        latest_listening_review = None
-        if latest_listening is not None:
-            matching_reviews = [
-                item
-                for item in listening_reviews
-                if item.session_id == latest_listening.id
-            ]
-            latest_listening_review = (
-                max(matching_reviews, key=lambda item: item.created_at)
-                if matching_reviews
-                else None
+
+        # 界面只统计观察数。原始观察、技术细节和来源仍完整保存在报告里。
+        def assessment_payload(artifact_id):
+            assessment = assessments.get(artifact_id)
+            if assessment is None or not compact:
+                return assessment.model_dump(mode="json") if assessment else None
+
+            def summary(axis):
+                if axis is None:
+                    return None
+                return {
+                    "axis": axis.axis.value,
+                    "status": axis.status.value,
+                    "ignored_for_ordering": axis.ignored_for_ordering,
+                    "observation_count": len(axis.observations),
+                }
+
+            return {
+                "evaluations": [summary(e) for e in assessment.evaluations],
+                "compliance_vs_target": summary(assessment.compliance_vs_target),
+                "compliance_as_generated": summary(assessment.compliance_as_generated),
+            }
+
+        latest_review = database.latest(StoredProjectReview, project_id)
+        latest_policy = max(manifest.policies, key=lambda p: p.created_at, default=None)
+        latest_release_decision = database.latest(StoredReleaseDecision, project_id)
+        latest_listening = database.latest(StoredListeningBundle, project_id)
+        latest_listening_review = (
+            database.latest(
+                ListeningReviewRecord, project_id, session_id=latest_listening.id
             )
+            if latest_listening
+            else None
+        )
         latest_listening_has_real_trials = bool(
             latest_listening
             and any(
@@ -1038,20 +1091,21 @@ def create_app(
                     ),
                     "acquisition_path": artifact.acquisition_path.value,
                     "brief_id": brief.id,
+                    "comparison_source_id": artifact.raw_payload.get(
+                        "comparison_source_id"
+                    ),
                     "requirements": [
                         requirement.model_dump(mode="json")
                         for requirement in brief.requirements
                     ],
                     "ending": (
-                        metric.ending.model_dump(mode="json")
+                        metric.ending.model_dump(
+                            mode="json", include={"classification"} if compact else None
+                        )
                         if metric is not None
                         else None
                     ),
-                    "assessment": (
-                        assessments[artifact.id].model_dump(mode="json")
-                        if artifact.id in assessments
-                        else None
-                    ),
+                    "assessment": assessment_payload(artifact.id),
                     "parent_state": parent_state,
                     "parent_artifact_ids": parent_ids,
                 }
@@ -1074,29 +1128,63 @@ def create_app(
             item["parent_state"] == "unknown" for item in candidates
         )
         return {
+            "astra": {**astra_jobs.status(), "jobs": studio.list(project_id)},
             "project": {
                 "id": manifest.project_id,
                 "title": manifest.title,
             },
-            "briefs": [item.model_dump(mode="json") for item in manifest.briefs],
+            "briefs": [
+                item.model_dump(
+                    mode="json",
+                    include={"id", "version", "lyrics", "style", "exclude"}
+                    if compact
+                    else None,
+                )
+                for item in manifest.briefs
+            ],
             "candidates": candidates,
             "latest_report": (
-                latest_report.model_dump(mode="json")
+                latest_report.model_dump(
+                    mode="json",
+                    include={
+                        "run": {"id"},
+                        "recommendation": True,
+                        "comparisons": {
+                            "__all__": {"artifact_a_id", "artifact_b_id", "hotspots"}
+                        },
+                    }
+                    if compact
+                    else None,
+                )
                 if latest_report is not None
                 else None
             ),
             "latest_review": (
-                latest_review.model_dump(mode="json")
+                latest_review.model_dump(
+                    mode="json",
+                    include={"review_packet": {"artifact_reviews", "target_brief_id"}}
+                    if compact
+                    else None,
+                )
                 if latest_review is not None
                 else None
             ),
             "policy": (
-                latest_policy.model_dump(mode="json")
+                latest_policy.model_dump(
+                    mode="json", include={"max_na_ratio"} if compact else None
+                )
                 if latest_policy is not None
                 else None
             ),
             "latest_release_decision": (
-                latest_release_decision.model_dump(mode="json")
+                latest_release_decision.model_dump(
+                    mode="json",
+                    include={
+                        "recommendation": {"user_final_choice", "user_override_reason"}
+                    }
+                    if compact
+                    else None,
+                )
                 if latest_release_decision is not None
                 else None
             ),
@@ -1131,7 +1219,16 @@ def create_app(
                 else None
             ),
             "lyric_analyses": [
-                item.model_dump(mode="json")
+                item.model_dump(
+                    mode="json",
+                    include={
+                        "locations": {
+                            "__all__": {"expected_text", "status", "start_s", "end_s"}
+                        }
+                    }
+                    if compact
+                    else None,
+                )
                 for item in latest_lyrics_by_artifact.values()
             ],
             "references": reference_payloads,
@@ -1146,7 +1243,10 @@ def create_app(
                 for item in manifest.directives
             ],
             "source_assessments": [
-                item.model_dump(mode="json") for item in manifest.source_assessments
+                item.model_dump(
+                    mode="json", include={"relationship"} if compact else None
+                )
+                for item in manifest.source_assessments
             ],
             "lineage": {
                 "known_edges": len(manifest.edges),
@@ -1193,23 +1293,50 @@ def create_app(
         return {"status": "ok", "version": __version__}
 
     @app.get("/", response_class=HTMLResponse)
-    def project_index_page() -> str:
+    def project_index_page(request: Request) -> Response:
         return _render_ui_shell(
+            request,
             page="projects",
             page_title="歌曲评估 · 本地项目",
         )
 
+    @app.api_route("/ui/overture.wav", methods=["GET", "HEAD"])
+    def overture_audio(request: Request) -> Response:
+        audio = overture.render()
+        size = len(audio)
+        headers = {"Accept-Ranges": "bytes", "Cache-Control": "private, no-cache"}
+        status = 200
+        # Safari 会先以 bytes=0-1 探测媒体。只响应单段请求，其他范围回退完整音频。
+        match = re.fullmatch(
+            r"bytes=(\d{0,16})-(\d{0,16})", request.headers.get("range", "")
+        )
+        if match and any(match.groups()) and request.method == "GET":
+            a, b = match.groups()
+            start = int(a) if a else max(0, size - int(b))
+            end = min(int(b), size - 1) if a and b else size - 1
+            if start > end:
+                return Response(
+                    status_code=416,
+                    headers={**headers, "Content-Range": f"bytes */{size}"},
+                )
+            headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+            status = 206
+            audio = audio[start : end + 1]
+        headers["Content-Length"] = str(len(audio))
+        return Response(
+            audio if request.method == "GET" else b"",
+            status_code=status,
+            media_type="audio/wav",
+            headers=headers,
+        )
+
     @app.get("/ui/{asset_name}")
-    def web_asset(asset_name: str) -> FileResponse:
+    def web_asset(asset_name: str, request: Request) -> Response:
         media_type = WEB_ASSETS.get(asset_name)
         asset_path = WEB_ROOT / asset_name
         if media_type is None or not asset_path.is_file():
             raise HTTPException(status_code=404, detail="UI asset not found")
-        return FileResponse(
-            asset_path,
-            media_type=media_type,
-            headers={"Cache-Control": "no-cache"},
-        )
+        return asset(FileVersion.read(asset_path)).response(request, media_type)
 
     @app.get("/projects")
     def projects() -> list[dict]:
@@ -1330,13 +1457,44 @@ def create_app(
         style: Annotated[str | None, Form(max_length=10_000)] = None,
         exclude: Annotated[str | None, Form(max_length=10_000)] = None,
         analyze_now: Annotated[bool, Form()] = True,
+        comparison_source_id: Annotated[str | None, Form(max_length=256)] = None,
     ) -> dict:
         project_id = project_id.strip()
         title = title.strip()
         if database.get(ProjectRecord, project_id) is not None:
             raise HTTPException(status_code=409, detail="project already exists")
         job_id = f"intake_{uuid.uuid4().hex}"
-        paths, names = stage_uploads(job_id, files)
+        if comparison_source_id:
+            source = database.get(ReleaseArtifact, comparison_source_id)
+            if (
+                source is None
+                or not source.local_path
+                or not source.file_sha256
+                or source.raw_payload.get("analysis_role")
+                in {"reference_only", "lineage_only"}
+            ):
+                raise HTTPException(status_code=422, detail="原版候选不可用")
+            try:
+                original = trusted_local_path(source.local_path, label="原版候选")
+                with original.open("rb") as stream:
+                    if (
+                        hashlib.file_digest(stream, "sha256").hexdigest()
+                        != source.file_sha256
+                    ):
+                        raise HTTPException(status_code=422, detail="原版文件发生变化")
+                    stream.seek(0)
+                    stem = slugify(source.title or "原曲")[:40]
+                    prior = UploadFile(
+                        stream,
+                        filename=f"原版-{stem}{original.suffix}",
+                    )
+                    paths, names = stage_uploads(job_id, [prior, *files])
+            except (OSError, ValueError) as exc:
+                raise HTTPException(
+                    status_code=422, detail="无法读取可信媒体库中的原版"
+                ) from exc
+        else:
+            paths, names = stage_uploads(job_id, files)
         try:
             intake_request = IntakeRequest(
                 project_id=project_id,
@@ -1344,6 +1502,7 @@ def create_app(
                 kind="upload",
                 upload_paths=paths,
                 original_filenames=names,
+                comparison_source_id=comparison_source_id,
                 lyrics=lyrics,
                 style=style,
                 exclude=exclude,
@@ -1363,10 +1522,17 @@ def create_app(
         return job.public_payload()
 
     @app.get("/intake-jobs")
-    def list_intake_jobs(limit: int = 50) -> list[dict]:
+    def list_intake_jobs(
+        request: Request, limit: int = 50, compact: bool = False
+    ) -> Response:
         if not 1 <= limit <= 100:
             raise HTTPException(status_code=422, detail="limit must be 1 to 100")
-        return [item.public_payload() for item in intake_store.list(limit=limit)]
+        payload = (
+            intake_store.summaries(limit=limit)
+            if compact
+            else [item.public_payload() for item in intake_store.list(limit=limit)]
+        )
+        return private_json(request, payload)
 
     @app.get("/intake-jobs/{job_id}")
     def get_intake_job(job_id: str) -> dict:
@@ -1448,29 +1614,31 @@ def create_app(
                 shutil.rmtree(root / project_key(job.project_id), ignore_errors=True)
         return {"deleted": True, "job_id": job_id}
 
-    @app.get("/projects/{project_id}", response_class=HTMLResponse)
-    def project_workspace_page(project_id: str) -> str:
-        project = database.get(ProjectRecord, project_id)
-        if project is None:
-            raise HTTPException(status_code=404, detail="project not found")
+    def workspace_shell(
+        request: Request, project_id: str, view: Literal["overview", "named", "plan"]
+    ) -> Response:
+        context = workspace_payload(project_id, compact=True)
+        title = {
+            "overview": "项目总览",
+            "plan": "参考段计划",
+            "named": "候选需求与技术复核",
+        }[view]
         return _render_ui_shell(
+            request,
             page="workspace",
-            page_title=f"{project.title} · 项目总览",
+            page_title=f"{context['project']['title']} · {title}",
             project_id=project_id,
-            initial_view="overview",
+            initial_view=view,
+            workspace=context,
         )
 
+    @app.get("/projects/{project_id}", response_class=HTMLResponse)
+    def project_workspace_page(request: Request, project_id: str) -> Response:
+        return workspace_shell(request, project_id, "overview")
+
     @app.get("/projects/{project_id}/plan", response_class=HTMLResponse)
-    def project_plan_page(project_id: str) -> str:
-        project = database.get(ProjectRecord, project_id)
-        if project is None:
-            raise HTTPException(status_code=404, detail="project not found")
-        return _render_ui_shell(
-            page="workspace",
-            page_title=f"{project.title} · 参考段计划",
-            project_id=project_id,
-            initial_view="plan",
-        )
+    def project_plan_page(request: Request, project_id: str) -> Response:
+        return workspace_shell(request, project_id, "plan")
 
     @app.post("/manifests/import")
     def import_manifest(manifest: ProjectManifest) -> dict:
@@ -1631,12 +1799,13 @@ def create_app(
                 status_code=422,
                 detail="final human choice requires explicit confirmation",
             )
-        reports = database.list(StoredAnalysisReport, project_id)
-        if request.run_id is not None:
-            reports = [item for item in reports if item.id == request.run_id]
-        if not reports:
+        stored = (
+            database.get(StoredAnalysisReport, request.run_id)
+            if request.run_id is not None
+            else database.latest(StoredAnalysisReport, project_id)
+        )
+        if stored is None or stored.project_id != project_id:
             raise HTTPException(status_code=404, detail="analysis report not found")
-        stored = max(reports, key=lambda item: item.created_at)
         candidate_ids = {item.artifact_id for item in stored.report.assessments}
         if request.artifact_id not in candidate_ids:
             raise HTTPException(
@@ -1745,19 +1914,14 @@ def create_app(
         take_by_id = {item.id: item for item in manifest.takes}
         event_by_id = {item.id: item for item in manifest.generation_events}
         brief_by_id = {item.id: item for item in manifest.briefs}
-        reports = database.list(StoredAnalysisReport, project_id)
-        latest_report = (
-            max(reports, key=lambda item: item.created_at).report if reports else None
-        )
+        stored = database.latest(StoredAnalysisReport, project_id)
+        latest_report = stored.report if stored is not None else None
         metrics = (
             {item.artifact_id: item for item in latest_report.audio_metrics}
             if latest_report is not None
             else {}
         )
-        policies = database.list(ProjectDecisionPolicy, project_id)
-        latest_policy = (
-            max(policies, key=lambda item: item.created_at) if policies else None
-        )
+        latest_policy = database.latest(ProjectDecisionPolicy, project_id)
         candidates = []
         for artifact in manifest.artifacts:
             if artifact.raw_payload.get("analysis_role") in {
@@ -1800,8 +1964,10 @@ def create_app(
         }
 
     @app.get("/projects/{project_id}/workspace-context")
-    def project_workspace_context(project_id: str) -> dict:
-        return workspace_payload(project_id)
+    def project_workspace_context(
+        project_id: str, request: Request, compact: bool = False
+    ) -> Response:
+        return private_json(request, workspace_payload(project_id, compact=compact))
 
     @app.get("/projects/{project_id}/evidence.json")
     def project_evidence_package(project_id: str) -> JSONResponse:
@@ -1836,8 +2002,9 @@ def create_app(
             },
         )
 
-    @app.get("/projects/{project_id}/artifacts/{artifact_id}/audio")
-    def artifact_audio(project_id: str, artifact_id: str) -> FileResponse:
+    def artifact_source(
+        project_id: str, artifact_id: str
+    ) -> tuple[ReleaseArtifact, Path]:
         artifact = database.get(ReleaseArtifact, artifact_id)
         if artifact is None or artifact.project_id != project_id:
             raise HTTPException(status_code=404, detail="artifact not found")
@@ -1852,19 +2019,144 @@ def create_app(
             raise HTTPException(status_code=404, detail="audio not found") from error
         if not path.is_file():
             raise HTTPException(status_code=404, detail="audio not found")
-        return FileResponse(path)
+        return artifact, path
+
+    def artifact_path(project_id: str, artifact_id: str) -> Path:
+        return artifact_source(project_id, artifact_id)[1]
+
+    @app.get("/projects/{project_id}/artifacts/{artifact_id}/audio")
+    def artifact_audio(project_id: str, artifact_id: str) -> FileResponse:
+        return FileResponse(artifact_path(project_id, artifact_id))
+
+    @app.post("/projects/{project_id}/artifacts/{artifact_id}/local-parts")
+    def local_parts(
+        request: Request, project_id: str, artifact_id: str, span: SeparationWindow
+    ) -> Response:
+        artifact, path = artifact_source(project_id, artifact_id)
+        if not part_audio.local_enabled():
+            raise HTTPException(503, "本机分离引擎未启用，仍可导入 WAV 分轨。")
+        if (
+            not 0.5 <= span.end_s - span.start_s <= part_audio.MAX_SECONDS + 1e-6
+            or not artifact.measured_file_duration_s
+            or span.end_s > artifact.measured_file_duration_s + 0.05
+        ):
+            raise HTTPException(422, "请在原曲内选择 0.5 至 30 秒的片段。")
+        try:
+            result = part_audio.prepare_local(
+                (project_id, artifact_id),
+                path,
+                artifact.file_sha256 or "",
+                span.start_s,
+                span.end_s,
+            )
+        except part_audio.SourceChanged as error:
+            raise HTTPException(409, "原录音与项目记录不一致，请核对音频。") from error
+        except part_audio.Busy as error:
+            raise HTTPException(429, str(error)) from error
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            raise HTTPException(503, "本机分离未成功，仍可导入独立 WAV。") from error
+        if not result["parts"]:
+            raise HTTPException(422, "这段没有清晰的声部，请换一段有音乐的位置。")
+        return private_json(request, result)
+
+    @app.get(
+        "/projects/{project_id}/artifacts/{artifact_id}/local-parts/{token}/{index}.wav"
+    )
+    def local_part(
+        project_id: str, artifact_id: str, token: str, index: int
+    ) -> Response:
+        artifact, path = artifact_source(project_id, artifact_id)
+        try:
+            track = part_audio.local_clip(
+                (project_id, artifact_id),
+                path,
+                artifact.file_sha256 or "",
+                token,
+                index,
+            )
+        except OSError:
+            track = None
+        if track is None:
+            raise HTTPException(404, "临时声部已释放，请关闭后重新分离。")
+        return Response(
+            track,
+            media_type="audio/wav",
+            headers={"Cache-Control": "private, no-store", "X-Separation": "demucs"},
+        )
+
+    @app.get("/projects/{project_id}/astra/jobs/{job_id}/parts/{index}.wav")
+    def separated_audio(project_id: str, job_id: str, index: int) -> Response:
+        job = studio.get(project_id, job_id)
+        result = job.get("result") or {}
+        if (
+            job["mode"] != "parts"
+            or job["state"] != "succeeded"
+            or result.get("mode") != "parts"
+            or not result.get("excerpts")
+            or not 0 <= index < len(result.get("parts", []))
+        ):
+            raise HTTPException(status_code=404, detail="找不到这个乐句的声部。")
+        # 只使用该项目已保存的选段。即使命中缓存，原音频也必须仍在受信目录内。
+        path = artifact_path(project_id, result["excerpts"][0]["artifact_id"])
+        try:
+            data, method = part_audio.part_clip(path, result, index)
+        except part_audio.SourceChanged as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except (OSError, RuntimeError, ValueError, KeyError) as error:
+            raise HTTPException(
+                status_code=422,
+                detail="暂时无法分离该段原声。请核对录音或导入独立 WAV。",
+            ) from error
+        return Response(
+            data,
+            media_type="audio/wav",
+            headers={"Cache-Control": "private, no-store", "X-Separation": method},
+        )
+
+    def waveform_response(
+        path: Path, start: float = 0, end: float | None = None
+    ) -> Response:
+        try:
+            wave = read_waveform(path, start, end)
+        except (OSError, ValueError, RuntimeError) as error:
+            raise HTTPException(status_code=422, detail="波形区间不可用") from error
+        return Response(
+            wave.peaks,
+            media_type="application/octet-stream",
+            headers={
+                "X-Clip-Seconds": f"{wave.seconds:.6f}",
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @app.get("/projects/{project_id}/artifacts/{artifact_id}/waveform")
+    def artifact_waveform(
+        project_id: str,
+        artifact_id: str,
+        start: Annotated[float, Query(ge=0, allow_inf_nan=False)] = 0,
+        end: Annotated[float | None, Query(gt=0, allow_inf_nan=False)] = None,
+    ) -> Response:
+        return waveform_response(artifact_path(project_id, artifact_id), start, end)
+
+    @app.get("/projects/{project_id}/artifacts/{artifact_id}/note-trace")
+    def artifact_notes(
+        request: Request,
+        project_id: str,
+        artifact_id: str,
+        page: Annotated[int, Query(ge=0, le=4095)] = 0,
+    ):
+        path = artifact_path(project_id, artifact_id)
+        try:
+            window = note_trace.read_window(path, page)
+            return private_json(
+                request, {**window, "notes": [vars(n) for n in window["notes"]]}
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail="音高暂不可用") from exc
 
     @app.get("/projects/{project_id}/review", response_class=HTMLResponse)
-    def project_review_page(project_id: str) -> str:
-        project = database.get(ProjectRecord, project_id)
-        if project is None:
-            raise HTTPException(status_code=404, detail="project not found")
-        return _render_ui_shell(
-            page="workspace",
-            page_title=f"{project.title} · 候选需求与技术复核",
-            project_id=project_id,
-            initial_view="named",
-        )
+    def project_review_page(request: Request, project_id: str) -> Response:
+        return workspace_shell(request, project_id, "named")
 
     @app.post("/suno/fetch")
     def suno_fetch(request: SunoFetchRequest) -> list[dict]:
@@ -1876,7 +2168,12 @@ def create_app(
         return [clip.model_dump(mode="json") for clip in clips]
 
     @app.post("/projects/{project_id}/analysis")
-    def analyze(project_id: str, request: AnalyzeRequest) -> dict:
+    def analyze(
+        project_id: str,
+        request: AnalyzeRequest,
+        http_request: Request,
+        compact: bool = False,
+    ) -> Response:
         try:
             manifest = database.export_manifest(project_id)
         except KeyError as error:
@@ -1884,34 +2181,16 @@ def create_app(
         review = request.review or ProjectReviewPacket(project_id=project_id)
         if review.project_id != project_id:
             raise HTTPException(status_code=422, detail="review project_id mismatch")
-        project_reviews = database.list(StoredProjectReview, project_id)
-        if project_reviews:
-            latest_project_review = max(
-                project_reviews,
-                key=lambda item: item.created_at,
-            )
-            review = merge_project_reviews(
-                review,
-                latest_project_review.review_packet,
-            )
+        latest_project_review = database.latest(StoredProjectReview, project_id)
+        if latest_project_review:
+            review = merge_project_reviews(review, latest_project_review.review_packet)
         stored_lyrics = database.list(LyricAnalysis, project_id)
-        listening_sessions = database.list(StoredListeningBundle, project_id)
-        listening_reviews = database.list(ListeningReviewRecord, project_id)
-        if listening_sessions:
-            latest_session = max(
-                listening_sessions,
-                key=lambda item: item.created_at,
+        latest_session = database.latest(StoredListeningBundle, project_id)
+        if latest_session:
+            latest_listening_review = database.latest(
+                ListeningReviewRecord, project_id, session_id=latest_session.id
             )
-            matching_reviews = [
-                item
-                for item in listening_reviews
-                if item.session_id == latest_session.id
-            ]
-            if matching_reviews:
-                latest_listening_review = max(
-                    matching_reviews,
-                    key=lambda item: item.created_at,
-                )
+            if latest_listening_review:
                 review = merge_project_reviews(
                     review,
                     latest_listening_review.review_packet,
@@ -1939,7 +2218,10 @@ def create_app(
         )
         with database.transaction():
             database.save(stored)
-        return report.model_dump(mode="json")
+        fields = {"run": {"id"}, "recommendation": {"status"}} if compact else None
+        return private_json(
+            http_request, report.model_dump(mode="json", include=fields)
+        )
 
     @app.get(
         "/projects/{project_id}/reports/{run_id}.md",
@@ -1952,11 +2234,11 @@ def create_app(
         return render_markdown(stored.report)
 
     @app.get("/projects/{project_id}/reports/{run_id}")
-    def get_report(project_id: str, run_id: str) -> dict:
+    def get_report(project_id: str, run_id: str, request: Request) -> Response:
         stored = database.get(StoredAnalysisReport, run_id)
         if not stored or stored.project_id != project_id:
             raise HTTPException(status_code=404, detail="report not found")
-        return stored.report.model_dump(mode="json")
+        return private_json(request, stored.report.model_dump(mode="json"))
 
     @app.post("/projects/{project_id}/blind-sessions")
     def blind_session(project_id: str, request: BlindSessionRequest) -> dict:
@@ -1977,10 +2259,7 @@ def create_app(
                 include_probes=request.include_probes,
                 max_hotspots_per_pair=request.max_hotspots_per_pair,
             )
-            generated = materialize_blind_media(
-                bundle,
-                media_root / bundle.session.id,
-            )
+            generated = prepare_blind_media(bundle, media_root / "clips-v1")
         except (KeyError, ValueError, OSError) as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
         record = bundle.to_record(run_id=request.run_id, media_files=generated)
@@ -1989,14 +2268,13 @@ def create_app(
         return listening_payload(record)
 
     @app.get("/listening-sessions/{session_id}")
-    def listening_session(session_id: str) -> dict:
+    def listening_session(session_id: str, request: Request) -> Response:
         record = database.get(StoredListeningBundle, session_id)
         if record is None:
             raise HTTPException(status_code=404, detail="listening session not found")
-        return listening_payload(record)
+        return private_json(request, listening_payload(record))
 
-    @app.get("/listening-media/{session_id}/{sample_id}")
-    def listening_media(session_id: str, sample_id: str) -> FileResponse:
+    def listening_path(session_id: str, sample_id: str) -> Path:
         record = database.get(StoredListeningBundle, session_id)
         if record is None:
             raise HTTPException(status_code=404, detail="listening session not found")
@@ -2012,7 +2290,22 @@ def create_app(
             raise HTTPException(status_code=404, detail="sample not found") from error
         if not path.is_file():
             raise HTTPException(status_code=404, detail="sample not found")
-        return FileResponse(path, media_type="audio/wav", filename="sample.wav")
+        return path
+
+    @app.get("/listening-media/{session_id}/{sample_id}/waveform")
+    def listening_waveform(session_id: str, sample_id: str) -> Response:
+        return waveform_response(listening_path(session_id, sample_id))
+
+    @app.get("/listening-media/{session_id}/{sample_id}")
+    def listening_media(session_id: str, sample_id: str) -> FileResponse:
+        path = listening_path(session_id, sample_id)
+        return FileResponse(
+            path,
+            media_type="audio/wav",
+            filename="sample.wav",
+            stat_result=path.stat(),
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.post("/listening/{session_id}/responses")
     def listening_responses(
@@ -2060,11 +2353,12 @@ def create_app(
         }
 
     @app.get("/listening/{session_id}", response_class=HTMLResponse)
-    def listening_page(session_id: str) -> str:
+    def listening_page(request: Request, session_id: str) -> Response:
         record = database.get(StoredListeningBundle, session_id)
         if record is None:
             raise HTTPException(status_code=404, detail="listening session not found")
         return _render_ui_shell(
+            request,
             page="blind",
             page_title="匿名盲听复核",
             project_id=record.project_id,

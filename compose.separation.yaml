@@ -1,0 +1,16 @@
+# 叠加在单独的 tailnet 配置或标准 Compose 服务上。权重只读挂载，不进入镜像。
+services:
+  app:
+    image: suno-song-evaluator:0.5.0-onnx
+    build:
+      args:
+        WITH_SEPARATION: "1"
+    environment:
+      SONG_EVAL_DEMUCS_MODEL: /models/htdemucs_6s_fp16weights.onnx
+    volumes:
+      - type: bind
+        source: ${SONG_EVAL_DEMUCS_MODEL_HOST:-./runtime/models/htdemucs_6s_fp16weights.onnx}
+        target: /models/htdemucs_6s_fp16weights.onnx
+        read_only: true
+        bind:
+          create_host_path: false

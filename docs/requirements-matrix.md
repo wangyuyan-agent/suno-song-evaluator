@@ -75,3 +75,19 @@ completion evidence; the named tests must exercise the corresponding invariant.
 | Browser clients cannot supply server file paths | typed public request models + server staging | `test_intake_api.py`, source inspection |
 | Cross-site writes and oversized bodies are rejected | origin/fetch-site + body-limit middleware | `test_intake_api.py` |
 | Suno fetches remain on controlled hosts and bounded | validated redirects + clip/file/duration limits | `test_importers.py`, `test_intake_api.py` |
+
+## v0.5 native audio review
+
+| Requirement | Implementation | Verification |
+|---|---|---|
+| Blind first pass, full second pass, selected reference and batch choice | `astra_review.py`, `astra.py` | `test_astra.py` inspects actual request envelopes with synthetic audio |
+| Explicit consent, fixed endpoint, dedicated key, no automatic retries | `astra.py`, `astra_jobs.py` | permission, redirection, timeout and provider-error tests |
+| No automatic release or mutation of blind evidence | separate SQLite records and local notes | review independence and export tests |
+| Timestamp, role and identity checks, whole-batch rejection | typed schemas and local validators | invalid time, anchor, abstention, role and cross-track tests |
+| Follow-ups and reversed order, A/A control | `followup` | evidence, order, contradiction and identical-pair tests |
+| Cancellation, reuse and cumulative budget across CLI and Web | `Studio` | restart, duplicate submission, cache, budget and cross-instance tests |
+| Compare an edit without overwriting an existing recording | project-scoped intake and staged original | `test_revision_preserves_original_and_only_runs_local_intake` |
+| Per-version Suno plan or explicit hold, including a rejected batch | `astra_production.py`, `studio.js` | `test_astra.py` covers consent, validation, text-only calls and failure recovery |
+| Time-aligned upper and lower pitches from local recordings | `note_trace.py`, `notation.js` | `test_note_trace.py` covers notes, noise, edges and M4A. `test_api.py` checks trusted media roots |
+| Instrument staves, local stem import and opt-in mix attribution | `astra_parts.py`, `parts.js`, `stems.js` | `test_astra.py` checks selection, evidence and MIDI export. `stems.test.cjs` checks local MIDI and WAV parsing |
+| Native browser playback of the home overture | `overture.py`, `notation.js`, `api.py` | `test_api.py` checks WAV data and range requests |

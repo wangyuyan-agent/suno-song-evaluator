@@ -32,13 +32,27 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked --extra dev
       - name: Format
-        run: uv run ruff format --check src tests
+        run: uv run ruff format --check src tests benchmarks
       - name: Lint
-        run: uv run ruff check src tests
+        run: uv run ruff check src tests benchmarks
       - name: JavaScript syntax
         run: |
           node --check src/songeval/web/app.js
+          node --check src/songeval/web/astra.js
+          node --check src/songeval/web/notation.js
+          node --check src/songeval/web/parts.js
+          node --check src/songeval/web/mix.js
+          node --check src/songeval/web/separation.js
+          node --check src/songeval/web/stems.js
+          node --check src/songeval/web/studio.js
+          node --check benchmarks/browser.js
+          node --check benchmarks/navigation.js
+          node --check benchmarks/score.js
+          node --check benchmarks/voices.js
+          node --check benchmarks/part_pages.js
           node --check design/claude/support.js
+      - name: Browser stem parsing and synchronized playback
+        run: node --test tests/stems.test.cjs tests/mix.test.cjs
       - name: Tests
         run: >-
           uv run pytest -q
@@ -55,3 +69,15 @@ jobs:
       - uses: actions/checkout@v7
       - name: Build image
         run: docker build --tag suno-song-evaluator:ci .
+      - name: Check optional CPU separation without downloading model weights
+        env:
+          SONG_EVAL_TAILSCALE_ORIGIN: https://music.example.ts.net:8444
+        run: |
+          docker compose --env-file .env.example -f compose.yaml -f compose.separation.yaml config --quiet
+          docker compose --env-file .env.example -f compose.tailnet.yaml -f compose.separation.yaml config --quiet
+          docker build --build-arg WITH_SEPARATION=1 --tag suno-song-evaluator:ci-onnx .
+          docker run --rm --network none --read-only --tmpfs /data --entrypoint python \
+            suno-song-evaluator:ci-onnx -I -c 'import onnxruntime as ort
+          from songeval import demucs_worker, part_audio
+          assert "CPUExecutionProvider" in ort.get_available_providers()
+          assert demucs_worker._schema() and not part_audio.local_enabled()'

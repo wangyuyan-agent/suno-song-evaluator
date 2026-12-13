@@ -1,0 +1,12 @@
+# 可选原生听评。与主配置或独立 tailnet 配置合并，仅挂载专用密钥。
+services:
+  app:
+    environment:
+      SONG_EVAL_ASTRA_API_KEY_FILE: /run/secrets/song_eval_astra_api_key
+      SONG_EVAL_ASTRA_LIMIT_USD: ${SONG_EVAL_ASTRA_LIMIT_USD:-}
+    secrets:
+      - song_eval_astra_api_key
+
+secrets:
+  song_eval_astra_api_key:
+    file: ${SONG_EVAL_ASTRA_API_KEY_FILE_HOST:-./secrets/astra_api_key.txt}

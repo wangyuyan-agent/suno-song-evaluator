@@ -27,8 +27,9 @@ def test_blind_keyboard_shortcuts_ignore_modified_or_composing_events():
     source = (Path(__file__).parents[1] / "src/songeval/web/app.js").read_text(
         encoding="utf-8"
     )
-    handler = source.split('document.addEventListener("keydown", (event) => {', 1)[1]
-    shortcut_branches = handler.index('if (event.key === " ")')
+    assert 'document.addEventListener("keydown", shortcut)' in source
+    handler = source.split("function shortcut(event) {", 1)[1]
+    shortcut_branches = handler.index("switch (event.key.toLowerCase())")
     guard = handler[:shortcut_branches]
     for condition in (
         "event.isComposing",
@@ -63,7 +64,10 @@ def test_blind_space_shortcut_preserves_button_and_link_activation():
     source = (Path(__file__).parents[1] / "src/songeval/web/app.js").read_text(
         encoding="utf-8"
     )
-    handler = source.split('document.addEventListener("keydown", (event) => {', 1)[1]
-    space_branch = handler.index('if (event.key === " ")')
+    assert 'document.addEventListener("keydown", shortcut)' in source
+    handler = source.split("function shortcut(event) {", 1)[1]
+    space_branch = handler.index("switch (event.key.toLowerCase())")
     interactive_guard = handler[:space_branch]
-    assert 'target.closest("button, a[href]")' in interactive_guard
+    assert 'event.key === " " && event.target.closest?.("button,a[href],summary")' in (
+        interactive_guard
+    )

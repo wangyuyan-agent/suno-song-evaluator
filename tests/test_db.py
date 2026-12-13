@@ -6,7 +6,47 @@ import pytest
 
 from songeval.db import Database, ImmutableRecordError, ReferentialIntegrityError
 from songeval.enums import OperationType, Provenance
-from songeval.models import ArtifactEdge, ProjectRecord, ProvenanceRecord
+from songeval.models import (
+    ArtifactEdge,
+    ListeningReviewRecord,
+    ListeningValidation,
+    ProjectRecord,
+    ProjectReviewPacket,
+    ProvenanceRecord,
+)
+
+
+def test_latest_matches_full_history_with_offsets_ties_and_missing_index(tmp_path):
+    kind = ListeningReviewRecord
+    with Database(tmp_path / "db.sqlite") as db:
+        assert db.latest(kind, "p") is None
+        for name, session_id, stamp in [
+            ("old", "first", "2026-01-02T08:00:00.000001+08:00"),
+            ("new_b", "first", "2026-01-02T00:00:00.000002Z"),
+            ("new_a", "first", "2026-01-02T00:00:00.000002Z"),
+            ("other", "second", "2026-01-02T01:00:00.000002Z"),
+        ]:
+            db.save(
+                kind(
+                    id=name,
+                    project_id="p",
+                    session_id=session_id,
+                    responses=(),
+                    validation=ListeningValidation(
+                        valid=True, failures=(), pair_outcomes={}
+                    ),
+                    review_packet=ProjectReviewPacket(project_id="p"),
+                    created_at=stamp,
+                )
+            )
+        assert db.latest(kind, "q", session_id="first") is None
+        assert db.latest(kind, "p", session_id="missing") is None
+        assert db.latest(kind, "p", session_id="first").id == "new_a"
+        assert db.latest(kind, "p").id == "other"
+        with db.transaction() as conn:
+            conn.execute("UPDATE entities SET created_at=NULL WHERE id='new_a'")
+        assert db.latest(kind, "p", session_id="first").id == "new_a"
+        assert db.latest(kind, "p").id == "other"
 
 
 def test_manifest_round_trip_preserves_unknown_metadata(tmp_path, minimal_manifest):

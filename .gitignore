@@ -14,6 +14,7 @@ __pycache__/
 *.sqlite-*
 *.sqlite3
 *.sqlite3-*
+*-astra.lock
 *.wav
 *.wave
 *.mp3
@@ -25,6 +26,9 @@ __pycache__/
 *.aif
 *.aiff
 *.wma
+*.onnx
+*.onnx.data
+*.ort
 *.pem
 *.key
 *.p12

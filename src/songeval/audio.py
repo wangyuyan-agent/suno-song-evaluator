@@ -4,8 +4,10 @@ import json
 import math
 import subprocess
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -28,6 +30,8 @@ from .models import (
 from .util import dbfs, file_sha256
 
 AUDIO_TOOL_TIMEOUT_S = 120
+# 声道滤波、立体声和频谱分析共用四个工作线程，避免项目多时按曲目创建线程。
+_audio_workers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="song-dsp")
 
 
 @dataclass(frozen=True)
@@ -47,6 +51,13 @@ class DecodedAudio:
     def mono(self) -> np.ndarray:
         if self.samples.ndim == 1:
             return self.samples
+        if self.channels == 1:
+            return self.samples[:, 0]
+        if self.channels == 2 and self.samples.dtype.kind == "f":
+            # 保留原有精度，仅省去对每个立体声采样点的通用归约。
+            result = self.samples[:, 0] + self.samples[:, 1]
+            result *= 0.5
+            return result
         return np.mean(self.samples, axis=1)
 
 
@@ -219,46 +230,166 @@ def load_audio(path: str | Path, always_2d: bool = True) -> DecodedAudio:
         return DecodedAudio(samples=samples, sample_rate_hz=sample_rate)
 
 
+class SequentialAudio(sf.SoundFile):
+    """显式顺序读取，不让 SoundFile 在每次 read 后重新定位有状态的 MP3 解码器。"""
+
+    def seekable(self) -> bool:
+        return False
+
+
+def read_excerpts(
+    path: str | Path, spans: set[tuple[float, float]]
+) -> dict[tuple[float, float], DecodedAudio]:
+    """压缩音频从头顺序解码到最后一个窗口，保留与整曲解码相同的状态。"""
+    try:
+        with SequentialAudio(path) as stream:
+            rate = stream.samplerate
+            ranges = {}
+            results = {}
+            for span in sorted(spans):
+                start = max(0, round(span[0] * rate))
+                end = min(len(stream), round(span[1] * rate))
+                if end <= start:
+                    results[span] = DecodedAudio(
+                        np.empty((0, stream.channels), dtype="f"), rate
+                    )
+                else:
+                    ranges[span] = (start, end)
+            if stream.format in {"WAV", "WAVEX", "RF64", "FLAC", "AIFF"}:
+                for span, (start, end) in ranges.items():
+                    stream.seek(start)
+                    results[span] = DecodedAudio(
+                        stream.read(end - start, dtype="float32", always_2d=True), rate
+                    )
+                return results
+            if not ranges:
+                return results
+            # 只保留需要的短片段。按时间顺序前进，重叠窗口分享同一批样本。
+            chunks: dict[tuple[float, float], list[np.ndarray]] = {
+                span: [] for span in ranges
+            }
+            frames = max(end for _, end in ranges.values())
+            for offset in range(0, frames, 131072):
+                block = stream.read(
+                    min(131072, frames - offset), dtype="float32", always_2d=True
+                )
+                for span, (start, end) in ranges.items():
+                    lo = max(0, start - offset)
+                    hi = min(len(block), end - offset)
+                    if hi > lo:
+                        chunks[span].append(block[lo:hi].copy())
+            for span, pieces in chunks.items():
+                if not pieces:
+                    raise ValueError("未能完整读取录音片段")
+                results[span] = DecodedAudio(
+                    pieces[0] if len(pieces) == 1 else np.concatenate(pieces), rate
+                )
+            return results
+    except (RuntimeError, TypeError):
+        # 对 libsndfile 不支持的格式保留原有 ffmpeg 时间轴与解码规则。
+        audio = load_audio(path)
+        rate = audio.sample_rate_hz
+        return {
+            (start, end): DecodedAudio(
+                audio.samples[
+                    max(0, round(start * rate)) : max(0, round(end * rate))
+                ].copy(),
+                rate,
+            )
+            for start, end in spans
+        }
+
+
+def read_excerpt(path: str | Path, start_s: float, end_s: float) -> DecodedAudio:
+    span = start_s, end_s
+    return read_excerpts(path, {span})[span]
+
+
 def _resample_mono(audio: DecodedAudio, target_rate: int) -> np.ndarray:
-    mono = np.asarray(audio.mono, dtype=np.float64)
-    if audio.sample_rate_hz == target_rate:
-        return mono
-    gcd = math.gcd(audio.sample_rate_hz, target_rate)
-    return signal.resample_poly(
-        mono,
-        target_rate // gcd,
-        audio.sample_rate_hz // gcd,
-    )
+    return _resample(audio.mono, audio.sample_rate_hz, target_rate)
+
+
+def _resample(values: np.ndarray, rate: int, target_rate: int) -> np.ndarray:
+    if rate == target_rate:
+        return np.asarray(values, dtype=np.float64)
+    gcd = math.gcd(rate, target_rate)
+    up, down = target_rate // gcd, rate // gcd
+    if len(values) <= 524288 or max(up, down) > 8192 or values.ndim != 1:
+        return signal.resample_poly(np.asarray(values, dtype=np.float64), up, down)
+
+    # 保持 scipy 默认 FIR 和整曲采样相位，不为整个长文件创建 float64 输入副本。
+    # 左右各扩展一个滤波半径，起点、步长及扩展长度均落在 down 的整数倍。
+    taps = _lowpass(max(up, down))
+    overlap = _fir_overlap(rate, target_rate)
+    step = (524288 // down) * down
+    result = np.empty((len(values) * up + down - 1) // down)
+
+    def part_range(lo: int, hi: int):
+        for first in range(lo, hi, step):
+            last = min(len(values), first + step)
+            offset = max(0, first - overlap)
+            part = np.asarray(values[offset : last + overlap], dtype=np.float64)
+            filtered = signal.resample_poly(part, up, down, window=taps)
+            begin, end = first * up // down, (last * up + down - 1) // down
+            shift = offset * up // down
+            result[begin:end] = filtered[begin - shift : end - shift]
+
+    # 两段写入互不重叠的区间。工作线程数量与歌曲长度无关。
+    middle = ((len(values) + 2 * step - 1) // (2 * step)) * step
+    left = _audio_workers.submit(part_range, 0, middle)
+    part_range(middle, len(values))
+    left.result()
+    return result
 
 
 def _silence_edges(
     mono: np.ndarray, sample_rate: int, threshold_dbfs: float = -55.0
 ) -> tuple[float, float]:
     threshold = 10 ** (threshold_dbfs / 20.0)
-    active = np.flatnonzero(np.abs(mono) >= threshold)
-    if len(active) == 0:
-        duration = len(mono) / sample_rate
-        return duration, duration
-    initial = active[0] / sample_rate
-    trailing = (len(mono) - 1 - active[-1]) / sample_rate
-    return float(initial), float(trailing)
+
+    def skip(values: np.ndarray) -> float:
+        for start in range(0, len(values), 65536):
+            block = np.asarray(values[start : start + 65536], dtype=np.float64)
+            active = np.abs(block) >= threshold
+            if np.any(active):
+                return (start + int(np.argmax(active))) / sample_rate
+        return len(values) / sample_rate
+
+    return skip(mono), skip(mono[::-1])
 
 
-def _approximate_lra(
-    mono: np.ndarray, sample_rate: int, block_s: float = 3.0
-) -> float | None:
-    block = max(1, int(block_s * sample_rate))
-    if len(mono) < block:
-        return None
-    values: list[float] = []
-    for start in range(0, len(mono) - block + 1, max(1, block // 2)):
-        rms = float(np.sqrt(np.mean(np.square(mono[start : start + block]))))
-        level = dbfs(rms)
-        if level > -70:
-            values.append(level)
-    if len(values) < 4:
-        return None
-    return float(np.percentile(values, 95) - np.percentile(values, 10))
+@lru_cache(maxsize=1)
+def _peak_kernel() -> tuple[np.ndarray, float, float]:
+    # 同 resample_poly(x,4,1) 的零相位低通滤波器，四相共用 21 个相邻样本。
+    taps = signal.firwin(81, 0.25, window=("kaiser", 5.0)) * 4
+    kernel = np.pad(taps, (0, 3)).reshape(21, 4)[::-1].copy()
+    # 每一相分成相邻两点的线性插值和零和残差。残差等于相邻一阶差分
+    # 与累积系数的点积，因此可用最大差分给出上界，绝不以采样峰值代替真峰值。
+    sums = kernel.sum(axis=0)
+    phase = np.arange(4) / 4
+    residual = kernel.copy()
+    residual[10] -= sums * (1 - phase)
+    residual[11] -= sums * phase
+    bound = np.abs(residual.cumsum(axis=0)).sum(axis=0).max()
+    kernel.setflags(write=False)
+    return kernel, float(np.abs(sums).max()) + 1e-12, float(bound) + 1e-12
+
+
+def _peak_block(chunk: np.ndarray, peak: float) -> float:
+    kernel, gain, slope = _peak_kernel()
+    width = 128
+    padded = np.pad(chunk, (10, 10 + (-len(chunk)) % width))
+    view = np.lib.stride_tricks.sliding_window_view
+    levels = view(np.abs(padded), width + 20)[::width].max(axis=1)
+    changes = view(np.abs(np.diff(padded)), width + 19)[::width].max(axis=1)
+    candidates = levels * gain + changes * slope >= peak
+    if not candidates.any():
+        return peak
+    windows = view(padded, 21)[: len(chunk)]
+    if np.count_nonzero(candidates) * 4 < len(candidates):
+        windows = windows[np.repeat(candidates, width)[: len(chunk)]]
+    result = windows @ kernel
+    return max(peak, float(result.max()), -float(result.min()))
 
 
 def _streaming_true_peak(
@@ -266,29 +397,32 @@ def _streaming_true_peak(
     sample_rate: int,
     oversample: int = 4,
     block_s: float = 2.0,
+    *,
+    leading: int = 0,
+    trailing: int = 0,
+    peak: float = 0.0,
 ) -> float:
-    values = np.asarray(samples, dtype=np.float64)
+    values = np.asarray(samples)
     if values.ndim == 1:
         values = values[:, None]
     if not len(values):
         return 0.0
     block = max(1, int(block_s * sample_rate))
-    peak = 0.0
     # Small overlap avoids losing interpolation peaks at block boundaries.
     overlap = min(64, block // 4)
     for channel_index in range(values.shape[1]):
         channel = values[:, channel_index]
-        start = 0
-        while start < len(channel):
-            end = min(len(channel), start + block)
+        start = leading
+        while start < len(channel) - trailing:
+            end = min(len(channel) - trailing, start + block)
             chunk_start = max(0, start - overlap)
             chunk_end = min(len(channel), end + overlap)
-            oversampled = signal.resample_poly(
-                channel[chunk_start:chunk_end],
-                oversample,
-                1,
-            )
-            peak = max(peak, float(np.max(np.abs(oversampled))))
+            chunk = np.asarray(channel[chunk_start:chunk_end], dtype=np.float64)
+            if oversample == 4:
+                peak = _peak_block(chunk, peak)
+            else:
+                oversampled = signal.resample_poly(chunk, oversample, 1)
+                peak = max(peak, float(np.max(np.abs(oversampled))))
             start = end
     return peak
 
@@ -306,7 +440,7 @@ def diagnose_ending(
     trailing_silence_s: float,
 ) -> EndingDiagnostics:
     """Describe the decoded file boundary without claiming an audible defect."""
-    values = np.asarray(mono, dtype=np.float64)
+    values = np.asarray(mono[-max(2, 2 * sample_rate) :], dtype=np.float64)
     if sample_rate <= 0 or len(values) < max(2, int(0.25 * sample_rate)):
         return EndingDiagnostics(
             classification="indeterminate",
@@ -377,33 +511,320 @@ def diagnose_ending(
     )
 
 
-def measure_audio(
-    path: str | Path,
+class PeakEnvelope:
+    """各声道等时峰值。保留反相信号、单侧独奏和跨块的尾部瞬态。"""
+
+    def __init__(self, frames: int, bins: int = 768):
+        if frames <= 0:
+            raise ValueError("所选区间没有可用的声音样本")
+        bins = min(bins, frames)
+        self.edges = np.arange(bins + 1, dtype=np.int64) * frames // bins
+        self.values = np.zeros(bins, dtype=np.float32)
+        self.offset = 0
+
+    def add(self, absolute: np.ndarray) -> None:
+        stop = self.offset + len(absolute)
+        if not len(absolute) or stop > self.edges[-1]:
+            raise ValueError("音频区间读取不完整")
+        first = self.edges.searchsorted(self.offset, side="right") - 1
+        last = self.edges.searchsorted(stop)
+        starts = self.edges[first:last] - self.offset
+        starts[0] = 0
+        peaks = np.maximum.reduceat(absolute.ravel(), starts * absolute.shape[1])
+        previous = self.values[first:last]
+        np.maximum(previous, peaks, out=previous)
+        self.offset = stop
+
+    def finish(self) -> bytes:
+        if self.offset != self.edges[-1]:
+            raise ValueError("音频区间读取不完整")
+        return np.rint(np.clip(self.values, 0, 1) * 255).astype(np.uint8).tobytes()
+
+
+class _MonoStatistics:
+    """6 秒一批，恰好对齐 1.5 秒响度步长。跨批只保留结尾及相邻样本。"""
+
+    def __init__(self, rate: int):
+        self.rate = rate
+        self.frames = self.leading = self.trailing = 0
+        self.total = 0.0
+        self.tail = np.empty(0, dtype=np.float32)
+        self.levels = []
+        self.loud = self.quiet = 0
+
+    def add(self, values: np.ndarray):
+        self.total += float(np.sum(values, dtype=np.float64))
+        leading, trailing = _silence_edges(values, self.rate)
+        if self.leading == self.frames:
+            self.leading += round(leading * self.rate)
+        silent = round(trailing * self.rate)
+        self.trailing = self.trailing + silent if silent == len(values) else silent
+        block = 3 * self.rate
+        hop = max(1, block // 2)
+        data = np.concatenate((self.tail[-hop:], values)) if self.frames else values
+        for start in range(0, len(data) - block + 1, hop):
+            rms = np.sqrt(
+                np.mean(np.square(data[start : start + block], dtype=np.float64))
+            )
+            level = dbfs(float(rms))
+            if level > -70:
+                self.levels.append(level)
+        # 跨批次的第一处跳变也计入。
+        offset = len(data) - len(values) - int(bool(self.frames))
+        for start in range(offset, len(data) - 1, 65536):
+            window = data[start : start + 65537]
+            delta = np.subtract(window[1:], window[:-1], dtype=np.float64)
+            np.abs(delta, out=delta)
+            self.loud += np.count_nonzero(delta > 0.25)
+            self.quiet += np.count_nonzero(delta <= 0.0096)
+        self.frames += len(values)
+        tail = max(2, 2 * self.rate)
+        if len(values) < tail and len(self.tail):
+            self.tail = np.concatenate((self.tail[-(tail - len(values)) :], values))
+        else:
+            self.tail = values[-tail:].copy()
+
+    def lra(self):
+        if len(self.levels) < 4:
+            return None
+        return float(np.percentile(self.levels, 95) - np.percentile(self.levels, 10))
+
+    def clicks(self, last: np.ndarray, reread: Callable[[], np.ndarray]) -> int:
+        # 过半差分在 [0, 0.0096] 内时，中位数和 MAD 都不超过 0.0096。
+        # 因此 median + 25 * MAD < 0.25。其他情况才需要整轨精确中位数。
+        if not self.loud or self.quiet * 2 > self.frames - 1:
+            return int(self.loud)
+        return _clicks(last if self.frames == len(last) else reread(), self.loud)
+
+
+def _clicks(mono: np.ndarray, loud: int) -> int:
+    diffs = np.subtract(mono[1:], mono[:-1], dtype=np.float64)
+    np.abs(diffs, out=diffs)
+    median = float(np.median(diffs, overwrite_input=True))
+    diffs -= median
+    np.abs(diffs, out=diffs)
+    mad = float(np.median(diffs, overwrite_input=True)) + 1e-12
+    threshold = max(0.25, median + 25.0 * mad)
+    if threshold == 0.25:
+        return int(loud)
+    del diffs
+    count = 0
+    for start in range(0, len(mono) - 1, 65536):
+        window = mono[start : start + 65537]
+        diff = np.subtract(window[1:], window[:-1], dtype=np.float64)
+        count += np.count_nonzero(np.abs(diff) > threshold)
+    return int(count)
+
+
+class _Stereo:
+    """分块合并双声道的协方差。每块各自居中，避免常量信号大数相减。"""
+
+    def __init__(self):
+        self.frames = 0
+        self.left_mean = self.right_mean = 0.0
+        self.left_power = self.right_power = self.covariance = 0.0
+        self.mid_power = self.side_power = 0.0
+
+    def add(self, samples: np.ndarray):
+        if samples.shape[1] != 2:
+            return
+        for start in range(0, len(samples), 65536):
+            left, right = samples[start : start + 65536].T.astype(np.float64, order="C")
+            total = self.frames + len(left)
+            weight = len(left) / total
+            factor = self.frames * weight
+            self.mid_power += _power(left + right)
+            self.side_power += _power(left - right)
+            ml = float(left.mean())
+            mr = float(right.mean())
+            dl, dr = ml - self.left_mean, mr - self.right_mean
+            self.left_mean += dl * weight
+            self.right_mean += dr * weight
+            left -= ml
+            right -= mr
+            self.left_power += _power(left) + dl * dl * factor
+            self.right_power += _power(right) + dr * dr * factor
+            self.covariance += float(np.einsum("i,i->", left, right)) + dl * dr * factor
+            self.frames = total
+
+    def metrics(self) -> tuple[float | None, float | None]:
+        if not self.frames:
+            return None, None
+        correlation = None
+        if min(self.left_power, self.right_power) > 1e-24 * self.frames:
+            ratio = self.covariance / math.sqrt(self.left_power * self.right_power)
+            correlation = max(-1.0, min(1.0, ratio))
+        mid = math.sqrt(self.mid_power / self.frames) * 0.5
+        side = math.sqrt(self.side_power / self.frames) * 0.5
+        return correlation, dbfs(side / max(mid, 1e-12))
+
+
+def _power(values: np.ndarray) -> float:
+    return float(np.einsum("i,i->", values, values))
+
+
+class _ChannelMeter:
+    """K 加权滤波器有连续状态。窗口跨块时保留最后 300 ms 的平方值。"""
+
+    def __init__(self, filters, rate: int, count: int):
+        self.filters = [(stage.b, stage.a, stage.passband_gain) for stage in filters]
+        self.states = [np.zeros(max(len(b), len(a)) - 1) for b, a, _ in self.filters]
+        self.carry = np.empty(0, dtype=np.float32)
+        self.hop = rate // 10
+        self.powers = np.empty(count)
+        self.first = 0
+
+    def add(self, samples: np.ndarray, final: bool):
+        values = samples
+        for i, (b, a, gain) in enumerate(self.filters):
+            output, self.states[i] = signal.lfilter(b, a, values, zi=self.states[i])
+            if gain != 1:
+                output *= gain
+            values = output.astype(samples.dtype, copy=False)
+        block = np.concatenate((self.carry, np.square(values)))
+        width = self.hop * 4
+        scale = 1.0 / width
+        # 沿用 pyloudnorm 在不同 NumPy 版本里的单窗口乘法精度。
+        dtype = np.asarray(scale * samples.dtype.type(1)).dtype
+        if len(block) >= width:
+            rows = np.lib.stride_tricks.sliding_window_view(block, width)[:: self.hop]
+            last = self.first + len(rows)
+            self.powers[self.first : last] = np.multiply(
+                np.sum(rows, axis=1), scale, dtype=dtype
+            )
+            self.first = last
+            block = block[len(rows) * self.hop :]
+        if final and self.first < len(self.powers):
+            # 末尾不足一窗时分母仍为完整窗口宽度。
+            self.powers[self.first] = np.sum(block) * scale
+            self.first += 1
+        self.carry = block.copy()
+
+
+def _gated_loudness(powers: np.ndarray) -> float | None:
+    weights = np.asarray([1.0, 1.0, 1.0, 1.41, 1.41])[: len(powers)]
+
+    def loudness(means):
+        with np.errstate(divide="ignore"):
+            return -0.691 + 10 * np.log10(np.sum(weights * means, axis=-1))
+
+    levels = loudness(powers.T)
+    absolute = levels >= -70.0
+    if not absolute.any():
+        return None
+    adaptive = loudness(powers[:, absolute].copy(order="C").mean(axis=1)) - 10
+    valid = (levels > -70.0) & (levels > adaptive)
+    if not valid.any():
+        return None
+    return float(loudness(powers[:, valid].copy(order="C").mean(axis=1)))
+
+
+def _inspect(
+    frames: int,
+    rate: int,
+    channels: int,
+    read: Callable[[int, int], np.ndarray],
+    replay: Callable[[], np.ndarray],
+    with_features: bool,
     artifact_id: str,
     analysis_run_id: str,
     acquisition_degraded: bool,
-) -> AudioMetrics:
-    audio = load_audio(path)
-    mono = np.asarray(audio.mono, dtype=np.float64)
-    peak = float(np.max(np.abs(audio.samples))) if len(audio.samples) else 0.0
-    true_peak = _streaming_true_peak(audio.samples, audio.sample_rate_hz)
-    clipped = float(np.mean(np.abs(audio.samples) >= 0.9999))
-    initial, trailing = _silence_edges(mono, audio.sample_rate_hz)
-    ending = diagnose_ending(
-        mono,
-        audio.sample_rate_hz,
-        trailing_silence_s=trailing,
+) -> tuple[AudioMetrics, FeatureSeries | None, bytes | None]:
+    if not frames:
+        raise ValueError("audio contains no decodable frames")
+    meter = pyln.Meter(rate)
+    filters = getattr(meter, "_filters", {})
+    streaming = (
+        not rate % 10
+        and frames >= 8 * rate
+        and channels <= 5
+        and filters
+        and all(hasattr(stage, "passband_gain") for stage in filters.values())
     )
-
-    diff = np.abs(np.diff(mono))
-    if len(diff):
-        median = float(np.median(diff))
-        mad = float(np.median(np.abs(diff - median))) + 1e-12
-        click_threshold = max(0.25, median + 25.0 * mad)
-        macro_click_count = int(np.count_nonzero(diff > click_threshold))
-    else:
-        macro_click_count = 0
-
+    count = int(np.round((frames / rate - 0.4) / 0.1)) + 1
+    meters = (
+        [_ChannelMeter(filters.values(), rate, count) for _ in range(channels)]
+        if streaming
+        else []
+    )
+    stats = _MonoStatistics(rate)
+    spectrum = _Spectrogram(frames, rate) if with_features else None
+    envelope = PeakEnvelope(frames) if with_features else None
+    halo = _fir_overlap(rate, 11025) if spectrum and streaming else 64
+    peak = true_peak = 0.0
+    clipped_count = 0
+    stereo = _Stereo()
+    batch = 6 * rate if streaming else frames
+    # 每批恰好包含三个 2 秒真峰值块和整倍数的响度步长。
+    # 前后留出真峰值和 FIR 的有效半径。曲中各批的起点对齐重采样相位。
+    pending = None
+    tasks = []
+    integrated_lufs = None
+    for first in range(0, frames, batch):
+        last = min(first + batch, frames)
+        stop = min(last + halo, frames)
+        offset = first if pending is None else first + halo
+        data = read(offset, stop - offset) if stop > offset else None
+        if pending is not None:
+            data = np.concatenate((pending, data)) if data is not None else pending
+        left = min(first, halo)
+        if data is None or len(data) != stop - first + left:
+            raise ValueError("音频提前结束，无法核验完整时长")
+        block = data[left : left + last - first]
+        pending = data[left + last - first - halo :].copy() if last < frames else None
+        # 上一批的 K 加权、频谱计算可以和这一批的顺序解码重叠。
+        # 同一个滤波器只在前一次完成后才继续，不跨批并发写入状态。
+        for task in tasks:
+            task.result()
+        tasks.clear()
+        if streaming:
+            for channel, m in enumerate(meters):
+                if channels == 2:
+                    tasks.append(
+                        _audio_workers.submit(m.add, block[:, channel], last == frames)
+                    )
+                else:
+                    m.add(block[:, channel], last == frames)
+        else:
+            # 短录音、非整数步长或库的滤波器接口变化时沿用公开接口。
+            try:
+                value = float(meter.integrated_loudness(block))
+                if np.isfinite(value):
+                    integrated_lufs = value
+            except (ValueError, ZeroDivisionError):
+                pass
+        values = DecodedAudio(data, rate).mono
+        mono = values[left : left + len(block)]
+        if spectrum is not None:
+            tasks.append(
+                _audio_workers.submit(
+                    spectrum.add_source, values, rate, left, len(block)
+                )
+            )
+        stats.add(mono)
+        absolute = np.abs(block)
+        if envelope:
+            envelope.add(absolute)
+        peak = max(peak, float(absolute.max()))
+        clipped_count += np.count_nonzero(absolute >= 0.9999)
+        true_peak = _streaming_true_peak(
+            data, rate, leading=left, trailing=stop - last, peak=true_peak
+        )
+        if streaming and channels == 2:
+            tasks.append(_audio_workers.submit(stereo.add, block))
+        else:
+            stereo.add(block)
+    for task in tasks:
+        task.result()
+    if meters:
+        if any(m.first != count for m in meters):
+            raise ValueError("响度窗口不完整")
+        integrated_lufs = _gated_loudness(np.stack([m.powers for m in meters]))
+    stereo_correlation, side_to_mid_db = stereo.metrics()
+    clipped = float(clipped_count / (frames * channels))
+    initial, trailing = stats.leading / rate, stats.trailing / rate
+    ending = diagnose_ending(stats.tail, rate, trailing_silence_s=trailing)
+    macro_click_count = stats.clicks(mono, replay)
     warnings: list[str] = []
     if initial > 2.0:
         warnings.append("long_initial_silence")
@@ -421,72 +842,118 @@ def measure_audio(
     if acquisition_degraded:
         warnings.append("format_sensitive_absolute_claims_disabled")
 
-    integrated_lufs: float | None
-    try:
-        meter = pyln.Meter(audio.sample_rate_hz)
-        integrated_lufs = float(meter.integrated_loudness(audio.samples))
-        if not np.isfinite(integrated_lufs):
-            integrated_lufs = None
-    except (ValueError, ZeroDivisionError):
-        integrated_lufs = None
-
-    stereo_correlation: float | None = None
-    side_to_mid_db: float | None = None
-    if audio.samples.ndim == 2 and audio.samples.shape[1] == 2:
-        left = audio.samples[:, 0].astype(np.float64)
-        right = audio.samples[:, 1].astype(np.float64)
-        if np.std(left) > 1e-12 and np.std(right) > 1e-12:
-            stereo_correlation = float(np.corrcoef(left, right)[0, 1])
-        mid = (left + right) / 2.0
-        side = (left - right) / 2.0
-        mid_rms = float(np.sqrt(np.mean(mid**2)))
-        side_rms = float(np.sqrt(np.mean(side**2)))
-        side_to_mid_db = dbfs(side_rms / max(mid_rms, 1e-12))
-
-    return AudioMetrics(
-        artifact_id=artifact_id,
-        analysis_run_id=analysis_run_id,
-        measured_file_duration_s=float(audio.duration_s),
-        sample_rate_hz=audio.sample_rate_hz,
-        channels=audio.channels,
-        peak_dbfs=dbfs(peak),
-        true_peak_dbfs=dbfs(true_peak),
-        integrated_lufs=integrated_lufs,
-        approximate_lra_lu=_approximate_lra(mono, audio.sample_rate_hz),
-        clipped_sample_ratio=clipped,
-        dc_offset=float(np.mean(mono)) if len(mono) else 0.0,
-        initial_silence_s=initial,
-        trailing_silence_s=trailing,
-        macro_click_count=macro_click_count,
-        stereo_correlation=stereo_correlation,
-        side_to_mid_db=side_to_mid_db,
-        acquisition_degraded=acquisition_degraded,
-        warnings=tuple(warnings),
-        technical_checks={
-            "decode": EvaluationStatus.PASS,
-            "silence_edges": (
-                EvaluationStatus.FAIL
-                if initial > 2.0 or trailing > 3.0
-                else EvaluationStatus.PASS
+    return (
+        AudioMetrics(
+            artifact_id=artifact_id,
+            analysis_run_id=analysis_run_id,
+            measured_file_duration_s=frames / rate,
+            sample_rate_hz=rate,
+            channels=channels,
+            peak_dbfs=dbfs(peak),
+            true_peak_dbfs=dbfs(true_peak),
+            integrated_lufs=integrated_lufs,
+            approximate_lra_lu=stats.lra(),
+            clipped_sample_ratio=clipped,
+            dc_offset=stats.total / frames,
+            initial_silence_s=initial,
+            trailing_silence_s=trailing,
+            macro_click_count=macro_click_count,
+            stereo_correlation=stereo_correlation,
+            side_to_mid_db=side_to_mid_db,
+            acquisition_degraded=acquisition_degraded,
+            warnings=tuple(warnings),
+            technical_checks={
+                "decode": EvaluationStatus.PASS,
+                "silence_edges": (
+                    EvaluationStatus.FAIL
+                    if initial > 2.0 or trailing > 3.0
+                    else EvaluationStatus.PASS
+                ),
+                "hard_cut_or_macro_glitch": (
+                    EvaluationStatus.INDETERMINATE
+                    if macro_click_count
+                    or ending.status == EvaluationStatus.INDETERMINATE
+                    else EvaluationStatus.PASS
+                ),
+                "ending_boundary": ending.status,
+                "decoded_clipping": (
+                    EvaluationStatus.INDETERMINATE
+                    if clipped > 1e-5
+                    else EvaluationStatus.PASS
+                ),
+                "vocal_timbre_change": EvaluationStatus.NOT_EVALUATED,
+            },
+            evidence_gaps=(
+                "vocal timbre change requires separated-vocal or human evidence",
             ),
-            "hard_cut_or_macro_glitch": (
-                EvaluationStatus.INDETERMINATE
-                if macro_click_count or ending.status == EvaluationStatus.INDETERMINATE
-                else EvaluationStatus.PASS
-            ),
-            "ending_boundary": ending.status,
-            "decoded_clipping": (
-                EvaluationStatus.INDETERMINATE
-                if clipped > 1e-5
-                else EvaluationStatus.PASS
-            ),
-            "vocal_timbre_change": EvaluationStatus.NOT_EVALUATED,
-        },
-        evidence_gaps=(
-            "vocal timbre change requires separated-vocal or human evidence",
+            ending=ending,
         ),
-        ending=ending,
+        spectrum.finish() if spectrum else None,
+        envelope.finish() if envelope else None,
     )
+
+
+def inspect_recording(
+    path: str | Path,
+    artifact_id: str,
+    analysis_run_id: str,
+    acquisition_degraded: bool,
+    *,
+    with_features: bool = True,
+) -> tuple[AudioMetrics, FeatureSeries | None, bytes | None]:
+    """分批计算客观指标和可选频谱，仅在差分不能排除异常时回读单声道。"""
+    try:
+        with SequentialAudio(path) as stream:
+
+            def replay() -> np.ndarray:
+                stream.seek(0)
+                samples = np.empty(len(stream), dtype=np.float32)
+                for first in range(0, len(samples), 131072):
+                    data = stream.read(
+                        min(131072, len(samples) - first),
+                        dtype="float32",
+                        always_2d=True,
+                    )
+                    samples[first : first + 131072] = DecodedAudio(
+                        data, stream.samplerate
+                    ).mono
+                return samples
+
+            return _inspect(
+                len(stream),
+                stream.samplerate,
+                stream.channels,
+                lambda _offset, n: stream.read(n, dtype="float32", always_2d=True),
+                replay,
+                with_features,
+                artifact_id,
+                analysis_run_id,
+                acquisition_degraded,
+            )
+    except sf.LibsndfileError:
+        audio = load_audio(path)
+        return _inspect(
+            len(audio.samples),
+            audio.sample_rate_hz,
+            audio.channels,
+            lambda start, n: audio.samples[start : start + n],
+            lambda: audio.mono,
+            with_features,
+            artifact_id,
+            analysis_run_id,
+            acquisition_degraded,
+        )
+
+
+def measure_audio(
+    path: str | Path,
+    artifact_id: str,
+    analysis_run_id: str,
+    acquisition_degraded: bool,
+) -> AudioMetrics:
+    return inspect_recording(
+        path, artifact_id, analysis_run_id, acquisition_degraded, with_features=False
+    )[0]
 
 
 def extract_features(
@@ -496,53 +963,135 @@ def extract_features(
     hop_length: int = 512,
 ) -> FeatureSeries:
     audio = load_audio(path)
-    mono = _resample_mono(audio, target_rate)
-    if len(mono) < n_fft:
-        mono = np.pad(mono, (0, n_fft - len(mono)))
-    frequencies, times, stft = signal.stft(
-        mono,
-        fs=target_rate,
-        window="hann",
-        nperseg=n_fft,
-        noverlap=n_fft - hop_length,
-        boundary=None,
-        padded=False,
+    return feature_series(
+        audio.mono, audio.sample_rate_hz, target_rate, n_fft, hop_length
     )
-    magnitude = np.abs(stft).T.astype(np.float64)
-    power = magnitude**2
-    energy = np.sqrt(np.mean(power, axis=1) + 1e-16)
-    energy_db = 20 * np.log10(energy + 1e-12)
-    centroid = np.sum(magnitude * frequencies[None, :], axis=1) / (
-        np.sum(magnitude, axis=1) + 1e-12
-    )
-    flux = np.zeros(len(magnitude), dtype=np.float64)
-    if len(magnitude) > 1:
-        positive = np.maximum(0.0, np.diff(magnitude, axis=0))
-        flux[1:] = np.sqrt(np.mean(positive**2, axis=1))
-    flux_scale = np.percentile(flux, 95) if len(flux) else 0.0
-    onset = flux / max(float(flux_scale), 1e-12)
 
-    chroma = np.zeros((len(magnitude), 12), dtype=np.float64)
-    valid = (frequencies >= 55.0) & (frequencies <= 5000.0)
-    valid_bins = np.flatnonzero(valid)
-    if len(valid_bins):
-        midi = np.rint(69 + 12 * np.log2(frequencies[valid_bins] / 440.0)).astype(int)
-        pitch_classes = np.mod(midi, 12)
-        for pitch_class in range(12):
-            bins = valid_bins[pitch_classes == pitch_class]
-            if len(bins):
-                chroma[:, pitch_class] = np.sum(power[:, bins], axis=1)
-    norms = np.linalg.norm(chroma, axis=1, keepdims=True)
-    chroma = chroma / np.maximum(norms, 1e-12)
-    return FeatureSeries(
-        times_s=times.astype(np.float64),
-        chroma=chroma,
-        onset=onset,
-        energy_db=energy_db,
-        centroid_hz=centroid,
-        duration_s=float(audio.duration_s),
-        hop_s=hop_length / target_rate,
-    )
+
+@lru_cache(maxsize=8)
+def _lowpass(factor: int) -> np.ndarray:
+    taps = signal.firwin(20 * factor + 1, 1 / factor, window=("kaiser", 5.0))
+    taps.setflags(write=False)
+    return taps
+
+
+def _fir_overlap(rate: int, target: int) -> int:
+    divisor = math.gcd(rate, target)
+    up, down = target // divisor, rate // divisor
+    return max(math.ceil(64 / down), math.ceil(10 * max(up, down) / (up * down))) * down
+
+
+class _Spectrogram:
+    """用一个未完成的分析窗和上一帧幅度跨批次计算频谱，不保留整轨 PCM。"""
+
+    def __init__(
+        self,
+        frames: int,
+        rate: int,
+        target: int = 11025,
+        size: int = 1024,
+        hop: int = 512,
+    ):
+        if not 0 < hop <= size:
+            raise ValueError("hop length must be in the analysis window")
+        self.target, self.size, self.hop = target, size, hop
+        self.duration = frames / rate
+        self.window = signal.get_window("hann", size)
+        self.freq = np.fft.rfftfreq(size, d=1.0 / target)
+        valid = np.flatnonzero((self.freq >= 55.0) & (self.freq <= 5000.0))
+        midi = np.rint(69 + 12 * np.log2(self.freq[valid] / 440.0)).astype(int)
+        self.bins = [valid[midi % 12 == note] for note in range(12)]
+        length = (frames * target + rate - 1) // rate
+        count = max(1, 1 + (length - size) // hop)
+        self.chroma = np.zeros((count, 12))
+        self.energy = np.empty(count)
+        self.centroid = np.empty(count)
+        self.flux = np.zeros(count)
+        self.index = 0
+        self.tail = np.empty(0)
+        self.previous = None
+
+    def add_source(self, mono: np.ndarray, rate: int, left: int, length: int):
+        divisor = math.gcd(rate, self.target)
+        up, down = self.target // divisor, rate // divisor
+        factor = max(up, down)
+        values = np.asarray(mono, dtype=np.float64)
+        if factor > 1:
+            # 同一采样率只设计一次低通滤波器，罕见的长滤波器不常驻内存。
+            window = _lowpass(factor) if factor <= 8192 else ("kaiser", 5.0)
+            values = signal.resample_poly(values, up, down, window=window)
+        begin = left * up // down
+        self.add(values[begin : begin + (length * up + down - 1) // down])
+
+    def add(self, mono: np.ndarray):
+        if len(self.tail):
+            mono = np.concatenate((self.tail, mono))
+        size, hop = self.size, self.hop
+        count = max(0, 1 + (len(mono) - size) // hop)
+        for start in range(0, count, 256):
+            length = min(256, count - start)
+            first = self.index
+            last = first + length
+            _, _, spectrum = signal.stft(
+                mono[start * hop : (start + length - 1) * hop + size],
+                fs=self.target,
+                window=self.window,
+                nperseg=size,
+                noverlap=size - hop,
+                boundary=None,
+                padded=False,
+            )
+            amplitude = np.abs(spectrum).T
+            power = np.square(amplitude)
+            energy = np.sqrt(np.mean(power, axis=1) + 1e-16)
+            self.energy[first:last] = 20 * np.log10(energy + 1e-12)
+            self.centroid[first:last] = np.sum(
+                amplitude * self.freq[None, :], axis=1
+            ) / (np.sum(amplitude, axis=1) + 1e-12)
+            if self.previous is not None:
+                delta = np.maximum(amplitude[0] - self.previous, 0)
+                self.flux[first] = np.sqrt(np.mean(np.square(delta)))
+            self.previous = amplitude[-1].copy()
+            delta = np.diff(amplitude, axis=0)
+            np.maximum(0, delta, out=delta)
+            np.square(delta, out=delta)
+            self.flux[first + 1 : last] = np.sqrt(np.mean(delta, axis=1))
+            for pitch_class, indices in enumerate(self.bins):
+                if len(indices):
+                    self.chroma[first:last, pitch_class] = np.sum(
+                        power[:, indices], axis=1
+                    )
+            self.index = last
+        self.tail = mono[count * hop :].copy()
+
+    def finish(self) -> FeatureSeries:
+        if not self.index:
+            self.add(np.zeros(self.size - len(self.tail)))
+        if self.index != len(self.flux):
+            raise ValueError("频谱窗口不完整")
+        times = (np.arange(self.index) * self.hop + self.size / 2) / self.target
+        norms = np.linalg.norm(self.chroma, axis=1, keepdims=True)
+        return FeatureSeries(
+            times_s=times,
+            chroma=self.chroma / np.maximum(norms, 1e-12),
+            onset=self.flux / max(float(np.percentile(self.flux, 95)), 1e-12),
+            energy_db=self.energy,
+            centroid_hz=self.centroid,
+            duration_s=self.duration,
+            hop_s=self.hop / self.target,
+        )
+
+
+def feature_series(
+    samples: np.ndarray,
+    rate: int,
+    target_rate: int = 11_025,
+    n_fft: int = 1024,
+    hop_length: int = 512,
+) -> FeatureSeries:
+    spectrum = _Spectrogram(len(samples), rate, target_rate, n_fft, hop_length)
+    spectrum.add(_resample(samples, rate, target_rate))
+    return spectrum.finish()
 
 
 def analyze_structure(

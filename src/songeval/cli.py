@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
+import time
 from pathlib import Path
 from typing import Annotated
 
@@ -12,6 +12,10 @@ from pydantic import ValidationError
 
 from .analyzer import ProjectAnalyzer
 from .api import create_app, validate_tailscale_origin
+from .astra import AstraError
+from .astra_jobs import Studio, Submission
+from .astra_jobs import status as astra_status
+from .astra_review import Request as AstraRequest
 from .audio import verify_deterministic_crop
 from .db import Database
 from .enums import Axis, PreservationIntent
@@ -26,8 +30,9 @@ from .listening import (
     BlindBundle,
     build_blind_session,
     build_listening_review,
-    materialize_blind_media,
+    export_blind_media,
     merge_project_reviews,
+    prepare_blind_media,
 )
 from .lyrics import (
     JsonTranscriptProvider,
@@ -876,13 +881,12 @@ def blind_session_command(
             if media_dir is not None
             else db.resolve().parent / "song-eval-review-media"
         )
-        service_media_dir = review_media_root / "listening" / bundle.session.id
-        generated = materialize_blind_media(bundle, service_media_dir)
+        pool = review_media_root / "clips-v1"
+        generated = prepare_blind_media(bundle, pool)
         export_media_dir = (output_dir / "media").resolve()
-        if export_media_dir != service_media_dir.resolve():
-            export_media_dir.mkdir(parents=True, exist_ok=True)
-            for sample_id, source in generated.items():
-                shutil.copy2(source, export_media_dir / f"{sample_id}.wav")
+        if export_media_dir == pool.resolve():
+            raise typer.BadParameter("请将盲听导出目录与服务缓存目录分开")
+        export_blind_media(generated, export_media_dir)
         with database.transaction():
             database.save(bundle.to_record(run_id=run_id, media_files=generated))
         payload = bundle.public_payload()
@@ -1163,6 +1167,98 @@ def plan_suno_command(
     if output is not None:
         _write_json(output, recommendation)
     typer.echo(recommendation.model_dump_json(indent=2))
+
+
+@app.command("astra")
+def astra_command(
+    project_id: Annotated[str, typer.Argument()],
+    db: Annotated[Path, typer.Option("--db", exists=True, dir_okay=False)],
+    request_file: Annotated[
+        Path | None,
+        typer.Option(
+            "--request",
+            exists=True,
+            dir_okay=False,
+            help="JSON scope for review, Suno plan, follow-up or duel",
+        ),
+    ] = None,
+    track: Annotated[
+        list[str] | None, typer.Option("--track", help="Candidate ID, repeat to select")
+    ] = None,
+    suno_plan: Annotated[
+        bool,
+        typer.Option("--suno-plan", help="Add a text-only Suno plan after the review"),
+    ] = False,
+    library_root: Annotated[
+        list[Path] | None,
+        typer.Option("--library-root", help="Trusted audio directory"),
+    ] = None,
+    confirmation: Annotated[
+        str | None,
+        typer.Option(
+            "--confirm-audio-and-cost",
+            help="Paste the preview fingerprint to allow sending to OpenAI and charges",
+        ),
+    ] = None,
+    budget: Annotated[
+        float | None, typer.Option("--budget-usd", help="Per-job reservation in USD")
+    ] = None,
+) -> None:
+    """Preview locally by default. Requires both confirmation and budget to send."""
+    if request_file and (track or suno_plan):
+        raise typer.BadParameter("Use include_production and tracks inside --request")
+    if (budget is None) != (confirmation is None):
+        raise typer.BadParameter(
+            "Include both --confirm-audio-and-cost and --budget-usd"
+        )
+    roots = (
+        db.resolve().parent / "song-eval-media",
+        db.resolve().parent / "song-eval-review-media",
+        *(p.expanduser().resolve() for p in library_root or ()),
+    )
+    with Database(db) as database:
+        studio = Studio(database, roots)
+        try:
+            if request_file:
+                spec = AstraRequest.model_validate_json(request_file.read_bytes())
+            else:
+                selected = track or [
+                    a.id
+                    for a in database.list(ReleaseArtifact, project_id)
+                    if a.raw_payload.get("analysis_role")
+                    not in {"lineage_only", "reference_only"}
+                ]
+                spec = AstraRequest(tracks=selected, include_production=suno_plan)
+            if confirmation is None:
+                preview = studio.plan(project_id, spec).preview()
+                value = {
+                    **astra_status(needs_audio=spec.mode != "production"),
+                    **preview,
+                    "request": spec.model_dump(),
+                    "remaining_usd": studio.remaining_usd(),
+                }
+            else:
+                submission = Submission(
+                    request=spec,
+                    fingerprint=confirmation,
+                    confirm_audio_and_cost=True,
+                    budget_usd=budget,
+                )
+                job_id = studio.start(project_id, submission)
+                while True:
+                    value = studio.get(project_id, job_id)
+                    if value["state"] not in ("running", "canceling"):
+                        break
+                    time.sleep(0.25)
+            typer.echo(json.dumps(value, ensure_ascii=False, indent=2))
+            if confirmation is not None and value["state"] != "succeeded":
+                raise typer.Exit(1)
+        except AstraError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        except (ValidationError, OSError) as exc:
+            raise typer.BadParameter("Check the scope, fingerprint and budget") from exc
+        finally:
+            studio.stop()
 
 
 @app.command("serve")

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import re
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from pathlib import Path
@@ -344,6 +346,12 @@ def test_api_does_not_serve_untrusted_paths_from_an_existing_database(
             "/listening-media/listen_untrusted_media/legacy_sample"
         )
 
+        assert (
+            client.get(
+                "/projects/project_test/artifacts/artifact_test/note-trace"
+            ).status_code
+            == 404
+        )
         assert artifact_response.status_code == 404
         assert artifact_response.json()["detail"] == "audio not found"
         assert listening_response.status_code == 404
@@ -373,6 +381,22 @@ def test_api_import_analyze_report_and_narrative(tmp_path, minimal_manifest):
         saved = client.get(f"/projects/project_test/reports/{run_id}")
         assert saved.status_code == 200
         assert saved.json()["run"]["id"] == run_id
+        assert saved.json() == payload
+        assert saved.headers["cache-control"] == "no-store"
+        assert saved.headers["content-encoding"] == "gzip"
+        compact = client.post(
+            "/projects/project_test/analysis?compact=true", json={"review": None}
+        )
+        second = compact.json()["run"]["id"]
+        assert second != run_id
+        assert compact.json() == {
+            "run": {"id": second},
+            "recommendation": {"status": "abstain"},
+        }
+        assert compact.headers["cache-control"] == "no-store"
+        assert len(compact.content) < 200
+        full = client.get(f"/projects/project_test/reports/{second}").json()
+        assert full["audio_metrics"] and full["run"]["id"] == second
 
         markdown = client.get(f"/projects/project_test/reports/{run_id}.md")
         assert markdown.status_code == 200
@@ -614,6 +638,29 @@ def test_api_missing_allowlisted_ui_asset_returns_404(tmp_path, monkeypatch):
     assert response.status_code == 404
 
 
+def test_workspace_shell_preserves_user_text_without_interpreting_html(
+    tmp_path, minimal_manifest
+):
+    title = "__BOOTSTRAP__<!--<script></script>__PAGE_TITLE__"
+    manifest = minimal_manifest.model_dump(mode="json")
+    manifest["title"] = title
+    with TestClient(
+        create_app(tmp_path / "ui.sqlite", media_dir=tmp_path / "media")
+    ) as client:
+        assert client.post("/manifests/import", json=manifest).status_code == 200
+        for path, view in (("", "overview"), ("/plan", "plan"), ("/review", "named")):
+            page = client.get(f"/projects/project_test{path}")
+            assert page.status_code == 200
+            assert page.headers["cache-control"] == "no-store"
+            assert "<title>__BOOTSTRAP__&lt;!--" in page.text
+            script = re.search(r'type="application/json">([^<]+)</script>', page.text)
+            assert script
+            parsed = json.loads(script[1])
+            assert parsed["workspace"]["project"]["title"] == title
+            assert parsed["initial_view"] == view
+        assert "project_test" not in client.get("/").text
+
+
 def test_production_ui_assets_and_workspace_context_are_data_bound(
     tmp_path,
     minimal_manifest,
@@ -623,9 +670,18 @@ def test_production_ui_assets_and_workspace_context_are_data_bound(
         index = client.get("/")
         assert index.status_code == 200
         assert "歌曲评估 · 本地项目" in index.text
-        assert 'src="/ui/app.js"' in index.text
-        assert 'href="/ui/app.css"' in index.text
-        assert 'href="/ui/icon.svg"' in index.text
+        for name in ("app.js", "app.css", "icon.svg"):
+            assert re.search(
+                r'"/ui/' + re.escape(name) + r'\?v=[a-f0-9]{20}"', index.text
+            )
+        assert "/ui/astra.js" not in index.text
+        assert "/ui/studio.js" not in index.text
+        for module in ("notation", "studio", "astra"):
+            for suffix in ("js", "css"):
+                asset = f"/ui/{module}.{suffix}"
+                if module == "notation" or (module == "studio" and suffix == "css"):
+                    assert asset in index.text
+                assert client.get(asset).status_code == 200
 
         css = client.get("/ui/app.css")
         javascript = client.get("/ui/app.js")
@@ -639,6 +695,26 @@ def test_production_ui_assets_and_workspace_context_are_data_bound(
         assert "4:34" not in javascript.text
         assert icon.status_code == 200
         assert icon.headers["content-type"].startswith("image/svg+xml")
+        path = re.search(r'"/ui/app\.js\?v=[a-f0-9]{20}"', index.text)[0][1:-1]
+        packed = client.get(path, headers={"Accept-Encoding": "gzip"})
+        assert packed.headers["content-encoding"] == "gzip"
+        assert "immutable" in packed.headers["cache-control"]
+        assert "immutable" not in javascript.headers["cache-control"]
+        raw = client.get(path, headers={"Accept-Encoding": "gzip;q=0, *;q=1"})
+        assert "content-encoding" not in raw.headers
+        assert packed.content == raw.content == javascript.content
+        assert int(packed.headers["content-length"]) < len(raw.content) // 2
+        assert packed.headers["etag"] != raw.headers["etag"]
+        assert (
+            client.get(
+                path,
+                headers={
+                    "Accept-Encoding": "gzip",
+                    "If-None-Match": packed.headers["etag"],
+                },
+            ).status_code
+            == 304
+        )
 
         assert (
             client.post(
@@ -670,6 +746,35 @@ def test_production_ui_assets_and_workspace_context_are_data_bound(
         assert payload["candidates"][0]["measured_duration_s"] == 8.0
         assert payload["candidates"][0]["audio_url"].endswith("/artifact_test/audio")
         assert payload["candidates"][0]["requirements"][0]["id"] == "lyrics"
+        compact = client.get("/projects/project_test/workspace-context?compact=true")
+        assert compact.headers["cache-control"] == "no-store"
+        assert compact.headers["content-encoding"] == "gzip"
+        assert len(compact.content) < len(context.content)
+        partial = compact.json()
+        inline = re.search(r'type="application/json">([^<]+)</script>', workspace.text)
+        assert inline and json.loads(inline[1])["workspace"] == partial
+        assert partial["latest_report"]["run"] == {"id": analyzed.json()["run"]["id"]}
+        assert (
+            partial["latest_report"]["recommendation"]
+            == payload["latest_report"]["recommendation"]
+        )
+        assert "audio_metrics" not in partial["latest_report"]
+        assert "audio_metrics" in payload["latest_report"]
+        wave_url = (
+            payload["candidates"][0]["audio_url"].removesuffix("audio") + "waveform"
+        )
+        wave = client.get(wave_url)
+        assert wave.status_code == 200 and len(wave.content) == 768
+        assert float(wave.headers["x-clip-seconds"]) == 8
+        assert wave.headers["cache-control"] == "no-store"
+        assert (
+            float(client.get(wave_url + "?start=2&end=4.5").headers["x-clip-seconds"])
+            == 2.5
+        )
+        assert client.get(wave_url + "?start=8&end=9").status_code == 422
+        assert (
+            client.get(wave_url.replace("artifact_test", "unknown")).status_code == 404
+        )
 
         private_config_path = str(tmp_path / "private-analysis-source.wav")
         report_record = app.state.database.require(
@@ -1043,6 +1148,37 @@ def test_api_builds_opaque_blind_media(tmp_path, minimal_manifest, tone_b):
         media = client.get(media_url)
         assert media.status_code == 200
         assert media.headers["content-type"].startswith("audio/wav")
+        assert "etag" not in media.headers and "last-modified" not in media.headers
+        assert media.headers["cache-control"] == "no-store"
+        assert "sample.wav" in media.headers["content-disposition"]
+        byte_range = client.get(media_url, headers={"Range": "bytes=0-43"})
+        assert (
+            byte_range.status_code == 206 and byte_range.content == media.content[:44]
+        )
+        masked = client.get(
+            media_url, headers={"Range": "bytes=0-1", "If-Range": '"old"'}
+        )
+        assert masked.status_code == 200 and "etag" not in masked.headers
+        wave = client.get(media_url + "/waveform")
+        assert wave.status_code == 200 and len(wave.content) == 768
+        assert "etag" not in wave.headers and "last-modified" not in wave.headers
+        assert "clips-v1" not in session.text
+        assert (
+            client.get(media_url.rsplit("/", 1)[0] + "/unknown/waveform").status_code
+            == 404
+        )
+        sizes = {f: f.stat().st_size for f in (tmp_path / "media").rglob("*.wav")}
+        assert 0 < len(sizes) < 2 * len(payload["trials"])
+        new = client.post(
+            "/projects/project_test/blind-sessions",
+            json={"run_id": report["run"]["id"]},
+        )
+        assert (
+            new.status_code == 200 and new.json()["review_url"] != payload["review_url"]
+        )
+        assert sizes == {
+            f: f.stat().st_size for f in (tmp_path / "media").rglob("*.wav")
+        }
 
 
 def test_api_rejects_blind_session_without_comparable_candidates(
@@ -1173,13 +1309,22 @@ def test_blind_session_survives_restart_and_accepts_review(
         payload = restored.json()
         assert payload["project_id"] == "project_test"
         assert payload["project_url"] == "/projects/project_test?view=named"
+        assert payload["trials"] == session_payload["trials"]
+        assert payload["round_summary"] == session_payload["round_summary"]
+        summary = payload["round_summary"]
+        assert summary["version_count"] == 2
+        assert summary["version_pairs"] == 1
+        assert summary["comparison_trials"] == 2 * summary["excerpt_pairs"]
+        assert summary["calibration_trials"] == 2
+        assert len(payload["trials"]) == summary["comparison_trials"] + 2
         assert client.get(payload["trials"][0]["left"]["media_url"]).status_code == 200
         page = client.get(payload["review_url"])
         assert page.status_code == 200
         assert "匿名盲听复核" in page.text
         assert "artifact_test" not in page.text
         assert "artifact_second" not in page.text
-        assert 'src="/ui/app.js"' in page.text
+        assert re.search(r'src="/ui/app\.js\?v=[a-f0-9]{20}"', page.text)
+        assert "/ui/astra.js" not in page.text and "/ui/notation.js" not in page.text
         stored = second_app.state.database.require(
             StoredListeningBundle,
             session_id,
@@ -1313,3 +1458,58 @@ def test_api_rejects_empty_audio_without_persisting_nan(tmp_path, minimal_manife
         assert analyzed.status_code == 422
         assert "no decodable frames" in analyzed.json()["detail"]
         assert not app.state.database.list(StoredAnalysisReport, "project_test")
+
+
+def test_local_pitch_window_is_scoped_and_read_only(tmp_path, minimal_manifest):
+    app = create_app(tmp_path / "notes.sqlite", media_dir=tmp_path / "media")
+    app.state.database.import_manifest(minimal_manifest)
+    url = "/projects/project_test/artifacts/artifact_test/note-trace"
+    with TestClient(app) as client:
+        response = client.get(url)
+        assert response.status_code == 200
+        data = response.json()
+        assert data["start_s"] == 0 and data["end_s"] == 8
+        assert [n["midi"] for n in data["notes"]] == [57, 64, 60]
+        assert str(tmp_path) not in response.text
+        for page in (-1, 1, 4096):
+            assert client.get(url, params={"page": page}).status_code == 422
+        assert client.get(url.replace("project_test", "other")).status_code == 404
+        assert not app.state.database.list(StoredAnalysisReport, "project_test")
+
+
+def test_overture_is_same_origin_playable_pcm_with_media_ranges(tmp_path):
+    import io
+    import wave
+
+    import numpy as np
+
+    from songeval import overture
+
+    app = create_app(tmp_path / "api.sqlite", media_dir=tmp_path / "media")
+    with TestClient(app) as client:
+        homepage = client.get("/")
+        assert '"overture":{"bpm":84,"voices":' in homepage.text
+        assert {sum(n[1] for n in v) for v in overture.SCORE["voices"]} == {12}
+        url = "/ui/overture.wav"
+        audio = client.get(url)
+        assert audio.headers["content-type"] == "audio/wav"
+        assert audio.headers["accept-ranges"] == "bytes"
+        assert client.head(url).headers["content-length"] == str(len(audio.content))
+        with wave.open(io.BytesIO(audio.content)) as data:
+            assert data.getsampwidth() == 2 and data.getnchannels() == 1
+            assert 9 < data.getnframes() / data.getframerate() < 10
+            pcm = np.frombuffer(data.readframes(data.getnframes()), dtype="<i2")
+            assert 18000 < np.abs(pcm).max() < 30000
+            assert all(
+                np.std(c) > 100
+                for c in np.array_split(pcm[: 8 * data.getframerate()], 24)
+            )
+        for part, expected in (
+            ("0-1", b"RI"),
+            ("12-", audio.content[12:]),
+            ("-100", audio.content[-100:]),
+        ):
+            response = client.get(url, headers={"Range": f"bytes={part}"})
+            assert response.status_code == 206 and response.content == expected
+            assert response.headers["content-range"].endswith(f"/{len(audio.content)}")
+        assert client.get(url, headers={"Range": "bytes=9999999-"}).status_code == 416

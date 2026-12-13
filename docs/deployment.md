@@ -18,13 +18,13 @@ For a private tailnet deployment, `compose.tailscale.yaml` instead publishes the
 app only on host loopback, disables Caddy by profile, and relies on Tailscale
 Serve for tailnet-only HTTPS. Application Basic Auth remains enabled.
 
-Version 0.4.0 also provides standalone `compose.tailnet.yaml` for trusted-device
+Version 0.5.0 also provides standalone `compose.tailnet.yaml` for trusted-device
 access without a Web password. It must not be combined with the base Compose
 file. See the passwordless procedure below; the default remote mode is unchanged.
 
 ## Account model
 
-Version 0.4.0 supports one trusted administrator account. It does not provide
+Version 0.5.0 supports one trusted administrator account. It does not provide
 registration, password recovery, per-project roles, multi-tenant isolation, or
 an audit log. Do not expose one deployment to mutually untrusted users. For
 teams, put an identity-aware proxy in front and keep the application Basic Auth
@@ -106,7 +106,7 @@ and preserves data in an explicit named volume:
 
 ```bash
 sudo ./deploy/prepare-linux.sh
-docker build --tag suno-song-evaluator:0.3.0 .
+docker build --tag suno-song-evaluator:0.5.0 .
 docker volume create song-eval-docker-run-data
 
 docker run --detach --name song-eval-docker-run \
@@ -118,7 +118,7 @@ docker run --detach --name song-eval-docker-run \
   --mount type=volume,source=song-eval-docker-run-data,target=/data \
   --mount type=bind,source="$(pwd)/audio",target=/library,readonly \
   --mount type=bind,source="$(pwd)/secrets/admin_password.txt",target=/run/secrets/song_eval_admin_password,readonly \
-  suno-song-evaluator:0.3.0 serve \
+  suno-song-evaluator:0.5.0 serve \
   --db /data/song-eval.sqlite \
   --host 0.0.0.0 --port 8765 --allow-remote \
   --allowed-host localhost \
@@ -317,6 +317,75 @@ The local-CA smoke can log that Caddy could not install its root certificate
 inside the read-only container. That is expected for this isolated test. A
 successful smoke does not prove public DNS reachability or ACME issuance; those
 must be verified on the real domain without `--insecure`.
+
+## Optional ONNX separation
+
+Use this overlay to separate a mixed recording on the same host as the app.
+It adds the CPU runtime to a separate image. The default image remains usable
+without the model. The app never downloads weights or sends audio to a model
+service for this operation.
+
+1. Obtain `htdemucs_6s_fp16weights.onnx` from the
+   [pinned model revision](https://huggingface.co/StemSplitio/htdemucs-6s-onnx/tree/49df9b6989cf2150840ea65b0bef77a2e471b678).
+   Place it in `runtime/models/` outside the Docker build context's included
+   files, or set `SONG_EVAL_DEMUCS_MODEL_HOST` to its absolute host path.
+   The file must be readable by UID/GID 10001. Keep the mount read-only.
+2. Verify the 136,428,532-byte file, build and test the image. This example
+   uses the standalone trusted-device configuration above. For an authenticated
+   deployment, retain your existing Compose file list and append
+   `-f compose.separation.yaml` instead.
+
+```sh
+set -eu
+model=${SONG_EVAL_DEMUCS_MODEL_HOST:-"$PWD/runtime/models/htdemucs_6s_fp16weights.onnx"}
+printf '%s  %s\n' 7ce55792e2231c93fbf92de95f5fd5b3a5e6c89f7db690dfd693e8f1dce56869 "$model" | sha256sum -c -
+docker compose -f compose.tailnet.yaml -f compose.separation.yaml config --quiet
+docker compose -f compose.tailnet.yaml -f compose.separation.yaml build app
+docker run --rm -i --network none --read-only --cpus 2 \
+  --tmpfs /data:rw,noexec,nosuid,size=110m,uid=10001,gid=10001 \
+  --tmpfs /tmp:rw,noexec,nosuid,size=48m \
+  --mount "type=bind,source=$model,target=/models/song.onnx,readonly" \
+  -e TMPDIR=/data -e OPENBLAS_NUM_THREADS=1 -e SONG_EVAL_DEMUCS_MODEL=/models/song.onnx \
+  --entrypoint /app/.venv/bin/python suno-song-evaluator:0.5.0-onnx \
+  -I - --seconds 30 < benchmarks/verify_onnx_service.py
+```
+
+The test imports a synthetic stereo mix into a temporary database, requests
+the same passage twice and checks the method, notes, distinct WAV files,
+and original recording. It never mounts the production volume. Measure
+headroom on the target machine and allow for other requests and the audio
+cache. A healthy HTTP endpoint alone does not prove model inference works.
+
+3. Follow the [backup procedure](#backup-boundary) before switching releases.
+   Run `docker compose -f compose.tailnet.yaml -f compose.separation.yaml up -d --no-deps --wait app`
+   using the same project name, volume paths and environment as before.
+   Keep the overlay on future updates. To disable it, recreate the app using
+   the original Compose configuration and image. Keep the data volume.
+
+The player reports the method used for each selection. Existing scores can
+fall back to score-guided separation when the model is unavailable. Generating
+new temporary parts directly from a mix requires a working model. Model
+output is an estimate and may contain bleed. The optional paid listening
+workflow has separate prerequisites.
+
+## Optional GPT-6.3 Astra listening
+
+The base service does not mount an audio-review key. To enable listening, put
+a single-line dedicated project key in a file readable by UID 10001, outside
+the library and build context. Set `SONG_EVAL_ASTRA_API_KEY_FILE_HOST` to its
+host path. Add `-f compose.astra.yaml` to the selected Compose configuration.
+The overlay also works with the standalone `compose.tailnet.yaml`. It adds no
+port or authentication exception. Validate the merged configuration first.
+
+```bash
+docker compose -f compose.yaml -f compose.astra.yaml config --quiet
+```
+
+Set `SONG_EVAL_ASTRA_LIMIT_USD` for a cumulative reservation cap on this
+database. A confirmed job needs outbound HTTPS to `api.openai.com`. All trusted
+administrators can spend the configured key's quota. Keep one application
+service per local SQLite volume and retain its jobs, cache and usage history
+when upgrading. See [the listening guide](astra.md) for data handling.
 
 ## Optional LLM narration
 

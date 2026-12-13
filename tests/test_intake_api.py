@@ -203,6 +203,24 @@ def test_active_job_delete_checks_status_before_partial_project(tmp_path):
     )
     job = app.state.intake_store.create(request, job_id="intake_active")
     client = TestClient(app)
+    short = client.get("/intake-jobs?compact=true")
+    assert short.headers["cache-control"] == "no-store"
+    assert short.json() == [
+        {
+            "id": job.id,
+            "title": job.request.title,
+            "kind": "upload",
+            "file_count": 1,
+            "step": job.step,
+            "status": job.status,
+            "progress": job.progress,
+            "error": None,
+            "project_url": None,
+        }
+    ]
+    assert "missing.wav" not in short.text
+    assert client.get("/intake-jobs").json() == [job.public_payload()]
+    assert client.get("/intake-jobs?compact=true&limit=101").status_code == 422
     response = client.delete(f"/intake-jobs/{job.id}")
     client.close()
 
@@ -852,3 +870,62 @@ def test_local_parent_paths_still_require_a_known_child_clip():
 
     with pytest.raises(SunoImportError, match="unknown child clip ID"):
         IntakeService._validate_web_parents(request, request.snapshots)
+
+
+def test_revision_preserves_original_and_only_runs_local_intake(
+    tmp_path, tone_a, tone_b
+):
+    path = tmp_path / "recheck.sqlite"
+    with TestClient(create_app(path, extra_allowed_hosts=("testserver",))) as c:
+        first = c.post(
+            "/intakes/upload",
+            data={"project_id": "origin", "title": "初版"},
+            files={"files": ("第一版.wav", tone_a.read_bytes(), "audio/wav")},
+        )
+        wait_for_job(c, first.json()["id"], "succeeded")
+        origin = c.get("/projects/origin/workspace-context").json()
+        baseline = origin["candidates"][0]["artifact_id"]
+        form = {
+            "project_id": "again",
+            "title": "修改复核",
+            "comparison_source_id": baseline,
+        }
+        repeated = c.post(
+            "/intakes/upload",
+            data=form,
+            files={"files": ("再来一次.wav", tone_a.read_bytes(), "audio/wav")},
+        )
+        assert repeated.status_code == 422
+        bad = c.post(
+            "/intakes/upload",
+            data={**form, "comparison_source_id": "../../private"},
+            files={"files": ("第二版.wav", tone_b.read_bytes(), "audio/wav")},
+        )
+        assert bad.status_code == 422
+        revision = c.post(
+            "/intakes/upload",
+            data=form,
+            files={"files": ("第二版.wav", tone_b.read_bytes(), "audio/wav")},
+        )
+        assert revision.status_code == 202, revision.text
+        assert str(tmp_path) not in revision.text
+        wait_for_job(c, revision.json()["id"], "succeeded")
+        assert c.get("/projects/origin/workspace-context").json() == origin
+        current = c.get("/projects/again/workspace-context").json()
+        assert current["latest_report"] and current["astra"]["jobs"] == []
+        a, b = current["candidates"]
+        assert a["comparison_source_id"] == baseline and a["artifact_id"] != baseline
+        assert b["comparison_source_id"] is None
+        quote = c.post(
+            "/projects/again/astra/preview",
+            json={"tracks": [a["artifact_id"], b["artifact_id"]]},
+        )
+        assert quote.status_code == 200, quote.text
+        assert quote.json()["facts"][a["artifact_id"]]["comparison_baseline"]
+        assert "comparison_baseline" not in quote.json()["facts"][b["artifact_id"]]
+    with Database(path) as db:
+        origin = db.get(ReleaseArtifact, baseline)
+        imported = db.get(ReleaseArtifact, a["artifact_id"])
+        assert Path(imported.local_path).read_bytes() == tone_a.read_bytes()
+        assert imported.file_sha256 == origin.file_sha256
+        assert imported.local_path != origin.local_path

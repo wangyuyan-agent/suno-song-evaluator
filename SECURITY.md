@@ -2,7 +2,7 @@
 
 ## Supported version
 
-Security fixes are applied to the latest `0.4.x` release.
+Security fixes target the latest supported release, currently 0.5.0.
 
 ## Reporting a vulnerability
 
@@ -44,6 +44,32 @@ private Suno metadata in a public issue.
   Suno-controlled hosts.
 - The optional LLM API key is read from process configuration or a secret file.
   Requests cannot substitute another provider URL.
+- Native audio review is off until a dedicated Astra key is configured. The
+  server accepts no provider URL or API key from the review request. Confirmed
+  jobs send metadata-stripped MP3 copies, plus the reviewed text scope, to
+  `https://api.openai.com/v1/responses`. The audio itself can identify people
+  or contain private material. Use only recordings you may disclose.
+- An optional composition step sends text excerpts, the selected brief and
+  available historical slider values. The overview uses the same trusted audio
+  paths as replay. Imported MIDI and WAV parts stay in the browser. Clicking
+  a note, copying text or selecting a range never submits an API job.
+- Separately confirmed instrument analysis sends only the selected listening
+  copy and the measured candidate note table with relative times and pitches.
+  Validated assignments are stored locally. MIDI exports include part names,
+  note pitches and timing relative to the excerpt. They contain no audio.
+- Optional Demucs separation uses a fixed, checksum-verified ONNX model.
+  Keep the model outside the build context and mount it read-only. Separation
+  runs on the machine serving the recording and needs no provider credentials.
+  Browser-imported WAV and MIDI stems stay on the viewing device.
+- Model output is untrusted. Validate structured outputs, time ranges,
+  candidate IDs and evidence references before accepting a step. No model
+  output executes an action in Suno or substitutes for human release evidence.
+- Treat the SQLite database and exported listening notes as private. They may
+  contain lyrics, prompts, questions and quoted passages. No request audio or
+  service key is written to the Astra cache. `store=false` does not guarantee
+  zero retention by OpenAI. See the [listening guide](docs/astra.md).
+- Every trusted user of an enabled service can start billable jobs. Use the
+  optional database reservation cap and independent controls on the API project.
 
 This release is single-administrator software, not a multi-tenant service. It
 does not provide RBAC, self-service accounts, or isolation between mutually

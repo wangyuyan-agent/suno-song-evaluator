@@ -3,7 +3,7 @@ FROM ghcr.io/astral-sh/uv:0.11.32-python3.12-trixie-slim@sha256:519357e414a4240a
 LABEL org.opencontainers.image.title="Suno Song Evaluator" \
       org.opencontainers.image.description="Evidence-first comparison and release support for Suno song candidates" \
       org.opencontainers.image.source="https://github.com/wangyuyan-agent/suno-song-evaluator" \
-      org.opencontainers.image.version="0.4.0" \
+      org.opencontainers.image.version="0.5.0" \
       org.opencontainers.image.licenses="MIT"
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -22,7 +22,12 @@ COPY pyproject.toml uv.lock README.md LICENSE ./
 RUN uv sync --locked --no-dev --no-install-project
 
 COPY src ./src
-RUN uv sync --locked --no-dev --no-editable
+ARG WITH_SEPARATION=0
+RUN case "$WITH_SEPARATION" in \
+      0) uv sync --locked --no-dev --no-editable ;; \
+      1) uv sync --locked --no-dev --no-editable --extra separation ;; \
+      *) echo "WITH_SEPARATION must be 0 or 1" >&2; exit 2 ;; \
+    esac
 
 RUN groupadd --gid 10001 song-eval \
     && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin song-eval \

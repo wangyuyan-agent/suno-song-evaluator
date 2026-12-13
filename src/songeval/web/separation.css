@@ -1,0 +1,102 @@
+/* 只在打开临时分谱时加载。复用工作区的谱面与色板。 */
+body:has(dialog.separation[open]) {
+  overflow: hidden;
+}
+dialog.separation {
+  padding: 0;
+  margin: auto;
+  width: min(1180px, calc(100% - 46px));
+  max-width: none;
+  max-height: 90dvh;
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  box-shadow: 0 22px 90px #142e2430;
+  overscroll-behavior: contain;
+}
+.separation::backdrop {
+  background: rgba(23, 49, 37, 0.32);
+  backdrop-filter: blur(5px);
+}
+.separation-head {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  background: var(--sage);
+  border-bottom: 1px solid var(--line);
+  padding: 16px clamp(16px, 2.2vw, 30px);
+}
+.separation-head h2 {
+  font: 600 23px/1.4 var(--serif);
+  margin: 0 8px 0 0;
+}
+.separation-at {
+  color: var(--ink-soft);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  margin-right: auto;
+}
+.separation-head .part-action:disabled {
+  opacity: 0.47;
+  cursor: default;
+}
+.separation-view > phrase-score {
+  border: 0;
+  border-radius: 0;
+}
+.separation-view > .part-action {
+  margin: 16px 24px;
+}
+.separation-wait {
+  display: flex;
+  gap: 14px;
+  align-items: center;
+  justify-content: center;
+  min-height: 150px;
+  font: 500 18px/1.5 var(--serif);
+}
+.separation-status {
+  font-size: 12px;
+  line-height: 1.7;
+  margin: 0;
+  color: var(--ink-soft);
+  padding: 11px clamp(16px, 2.2vw, 30px);
+  border-top: 1px solid var(--line);
+}
+@media (max-width: 620px) {
+  dialog.separation {
+    width: calc(100% - 12px);
+    max-height: 95dvh;
+    border-radius: 10px;
+  }
+  .separation-head {
+    padding: 10px 12px;
+    flex-wrap: wrap;
+    gap: 7px;
+  }
+  .separation-head h2 {
+    font-size: 18px;
+    flex: 1;
+  }
+  .separation-at {
+    order: 3;
+    font-size: 12px;
+  }
+  .separation-head .part-action {
+    order: 4;
+    font-size: 11px;
+    padding-inline: 8px;
+  }
+  .separation-head:has(.part-action)::after {
+    content: "";
+    order: 2;
+    flex-basis: 100%;
+  }
+  .separation-head:not(:has(.part-action)) .separation-at {
+    order: 0;
+  }
+}

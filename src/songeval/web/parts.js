@@ -1,0 +1,891 @@
+"use strict";
+
+// 声部分轨都在同一 AudioContext 时钟调度。原录音单独播放，不用静音原曲充当计时器。
+(() => {
+  let context, owner, suspendTimer;
+  function audioContext() {
+    clearTimeout(suspendTimer);
+    if (!context || context.state === "closed") {
+      const Protocol = window.AudioContext || window.webkitAudioContext;
+      if (!Protocol) throw Error("当前浏览器不支持 Web Audio，请用支持的浏览器试听声部。");
+      context = new Protocol({ latencyHint: "interactive" });
+    }
+    return context;
+  }
+
+  document.addEventListener(
+    "play",
+    (e) => {
+      if (owner && e.target instanceof HTMLMediaElement && !e.target.paused)
+        owner.interrupt(e.target === owner.original);
+    },
+    true
+  );
+  window.addEventListener("pagehide", () => owner?.interrupt());
+
+  class PartMixer {
+    static prepare() {
+      // 从已存乐句的乐器名直接进入时，用户手势早于读取乐谱的异步请求。
+      const ctx = audioContext();
+      ctx.resume().catch(() => {});
+      suspendTimer = setTimeout(() => {
+        if (!owner?.running && ctx.state === "running") ctx.suspend().catch(() => {});
+      }, 3000);
+    }
+    static pauseCurrent() {
+      owner?.pause();
+    }
+    constructor({ progress, message, release, original }) {
+      this.original = original;
+      this.progress = progress;
+      this.message = message;
+      this.release = release;
+      this.gains = new Map();
+    }
+    get running() {
+      return !!this.job;
+    }
+    get loading() {
+      return !!this.job && this.job.at == null;
+    }
+    get time() {
+      if (!this.job) return null;
+      const { at, from } = this.job;
+      if (at == null) return from;
+      const delta = Math.max(0, context.currentTime - at);
+      return this.position(this.job, delta);
+    }
+    position({ from, loop, start, end }, delta) {
+      return loop ? start + ((from - start + delta) % (end - start)) : Math.min(end, from + delta);
+    }
+    volume(index, value) {
+      if (value === undefined) return this.gains.get(index) ?? 1;
+      this.gains.set(index, value);
+      this.job?.channels.get(index)?.level.gain.setTargetAtTime(value, context.currentTime, 0.01);
+    }
+    async start(data, indices, span, from, loop) {
+      this.halt();
+      if (owner && owner !== this) owner.interrupt();
+      owner = this;
+      const start = span.start_s,
+        end = span.end_s;
+      const job = { data, indices, from, start, end, loop, at: null, channels: new Map() };
+      this.job = job;
+      this.progress(from);
+      this.message("");
+      try {
+        const ctx = audioContext();
+        const ready = ctx.resume();
+        for (const media of document.querySelectorAll("audio")) if (!media.paused) media.pause();
+        job.bus = ctx.createGain();
+        job.bus.gain.value = data.files ? 1 / Math.sqrt(indices.length) : 1;
+        const limiter = ctx.createDynamicsCompressor();
+        limiter.threshold.value = -1.5;
+        limiter.knee.value = 1;
+        limiter.ratio.value = 16;
+        limiter.attack.value = 0.003;
+        limiter.release.value = 0.12;
+        job.bus.connect(limiter).connect(ctx.destination);
+        job.limiter = limiter;
+        job.hint = setTimeout(() => {
+          if (this.job === job && this.loading)
+            this.message(
+              data.files ? "正在准备本地声部…" : "正在本机分离这句的全部声部，首次试听需要几秒…"
+            );
+        }, 160);
+        // 先在用户手势里解锁 Web Audio。渲染器下载期间仍能取消或换轨。
+        const url = document.querySelector('meta[name="part-renderer"]').content;
+        await Promise.all([ready, window.PartRenderer || import(url)]);
+        if (this.job !== job) return;
+        if (!this.renderer || this.renderer.context !== ctx) {
+          this.renderer?.reset();
+          this.renderer = new window.PartRenderer(ctx, this);
+        }
+        const { lo, hi, block } = this.renderer.chunk(job, from);
+        const buffers = await Promise.all(
+          indices.map((i) => this.renderer.buffer(job, i, block, lo, hi))
+        );
+        if (this.job !== job) return;
+        clearTimeout(job.hint);
+        this.message("");
+        job.at = ctx.currentTime + 0.022;
+        indices.forEach((id, k) => this.renderer.attach(job, id, from, 0, buffers[k]));
+        this.progress(from);
+        if (!loop) this.finish(job);
+      } catch (error) {
+        this.fail(job, error);
+      }
+    }
+    finish(job) {
+      if (this.job !== job) return;
+      const left = job.at + job.end - job.from - context.currentTime;
+      if (left > 0.004) job.timer = setTimeout(() => this.finish(job), left * 1000);
+      else {
+        this.halt();
+        this.progress(job.end);
+      }
+    }
+    switchVoices(indices, t) {
+      return this.renderer?.switchVoices(indices, t) ?? false;
+    }
+    fail(job, error) {
+      if (this.job !== job) return;
+      this.pause();
+      this.message(
+        error.name === "NotAllowedError"
+          ? "浏览器阻止了声音，请再点一次播放。"
+          : error instanceof TypeError || error.name === "EncodingError"
+            ? "未能载入声部。请检查本地服务后重试。"
+            : error.message,
+        true
+      );
+    }
+    halt() {
+      const job = this.job;
+      this.job = null;
+      if (!job) return;
+      clearTimeout(job.timer);
+      clearTimeout(job.hint);
+      if (job.bus) {
+        for (const channel of job.channels.values()) this.renderer.detach(job, channel);
+        setTimeout(() => {
+          job.bus.disconnect();
+          job.limiter?.disconnect();
+        }, 36);
+        clearTimeout(suspendTimer);
+        suspendTimer = setTimeout(() => {
+          if (!owner?.running && context?.state === "running") context.suspend().catch(() => {});
+        }, 400);
+      }
+    }
+    pause() {
+      const t = this.time;
+      this.halt();
+      this.message("");
+      if (t != null) this.progress(t);
+    }
+    interrupt(sameRecording = false) {
+      this.pause();
+      // 来回比对原声时复用已解码的选段和音量。换到另一首、另一张谱或离开时释放。
+      if (sameRecording) this.renderer?.closeWorker();
+      else this.reset();
+      this.release();
+    }
+    reset() {
+      this.halt();
+      if (owner === this) owner = null;
+      this.renderer?.reset();
+      this.renderer = null;
+      this.gains.clear();
+      this.message("");
+    }
+  }
+  window.PartMixer = PartMixer;
+})();
+
+// 总览、复核、参考段和听评室复用同一份索引。只对齐同一条录音、当前可见区间内的乐句。
+window.createPartLibrary = (projectId, records, api) => {
+  const base = "/projects/" + encodeURIComponent(projectId) + "/astra/jobs/";
+  const cache = new Map();
+  const path = (id) => base + encodeURIComponent(id);
+  const same = (a, b) =>
+    !!a &&
+    !!b &&
+    a.artifact_id === b.artifact_id &&
+    Math.abs(a.start_s - b.start_s) < 0.0001 &&
+    Math.abs(a.end_s - b.end_s) < 0.0001;
+  const list = (span) =>
+    records()
+      .filter((row) => row.mode === "parts" && row.state === "succeeded")
+      // 列表是摘要。刚完成的任务只有完整结果，返回听评时也应马上能用。
+      .map((row) =>
+        row.result
+          ? {
+              ...row,
+              excerpt: row.result.excerpts?.[0] || row.spec?.excerpts?.[0],
+              instruments: row.result.parts?.map((part) => part.name),
+            }
+          : row
+      )
+      .filter((row) => {
+        const clip = row.excerpt;
+        return (
+          row.instruments?.length &&
+          clip?.end_s > clip?.start_s &&
+          clip.artifact_id === span.artifact_id &&
+          clip.start_s >= span.start_s - 0.0001 &&
+          clip.end_s <= span.end_s + 0.0001
+        );
+      })
+      .sort((a, b) => a.excerpt.start_s - b.excerpt.start_s);
+  const exact = (span) => list(span).find((row) => same(row.excerpt, span));
+  const result = async (id) => {
+    const known = records().find((row) => row.id === id)?.result;
+    if (known) return known;
+    if (!cache.has(id)) {
+      cache.set(
+        id,
+        api(path(id))
+          .then((row) => row.result)
+          .catch((error) => {
+            cache.delete(id);
+            throw error;
+          })
+      );
+    }
+    return cache.get(id);
+  };
+  async function read(span, parent, stored = exact(span)) {
+    if (!stored || !same(stored.excerpt, span)) return null;
+    const data = await result(stored.id);
+    if (
+      !same(data?.excerpts?.[0], span) ||
+      !data.parts?.length ||
+      data.parts.length !== stored.instruments?.length ||
+      data.parts.some((part, index) => part.name !== stored.instruments[index])
+    )
+      return null;
+    if (parent) {
+      const review =
+        parent.mode === "production" ? await result(parent.result.review_id) : parent.result;
+      const digest = review?.audio_sha256?.[span.artifact_id];
+      if (!digest || digest !== data.audio_sha256?.[span.artifact_id]) return null;
+    }
+    return {
+      ...data,
+      stemsUrl: path(stored.id) + "/parts/",
+      midiUrl: path(stored.id) + "/parts.mid",
+    };
+  }
+  return { list, exact, read };
+};
+
+// 选中声部时，谱面和试听使用同一组轨道。返回原曲后沿用乐句时间。
+window.createPartControls = ({
+  host,
+  settings,
+  getSpan,
+  getCursor,
+  getLoop,
+  progress,
+  changed,
+  node,
+  control,
+  clock,
+}) => {
+  const rail = node("div", "part-controls");
+  const tabs = node("div", "part-tabs");
+  tabs.setAttribute("role", "group");
+  tabs.setAttribute("aria-label", "谱面视图");
+  const overview = control("part-tab", "总谱", () => choose(false));
+  const separated = control("part-tab", "乐器分谱", () => choose(true));
+  separated.setAttribute("aria-label", "乐器分谱");
+  tabs.append(overview, separated);
+  const choices = node("div", "part-choices");
+  choices.setAttribute("role", "group");
+  choices.setAttribute("aria-label", "乐器与人声");
+  const feedback = node("div", "part-feedback");
+  feedback.setAttribute("role", "status");
+  const levels = node("details", "part-levels");
+  const levelBody = node("div", "part-faders");
+  levels.append(node("summary", "", "声部音量"), levelBody);
+  const source = node("span", "part-source");
+  const tools = node("div", "part-tools");
+  const reasons = node("details", "part-reasons");
+  const summary = node("summary", "", "听辨依据");
+  const detail = node("div", "part-info");
+  reasons.append(summary, detail);
+  const area = node("div", "part-area");
+  const notice = node("div", "part-notice");
+  notice.setAttribute("role", "status");
+  const settingsPanel = node("details", "part-load");
+  settingsPanel.append(node("summary", "", "导入分轨"));
+  const importBlock = node("div", "part-import");
+  const offset = node("select", "part-offset");
+  offset.setAttribute("aria-label", "分轨起点");
+  for (const [value, label] of [
+    ["song", "与原曲从零秒对齐"],
+    ["phrase", "从本句开头对齐"],
+  ]) {
+    const o = node("option", "", label);
+    o.value = value;
+    offset.append(o);
+  }
+  const input = node("input", "part-input");
+  input.type = "file";
+  input.multiple = true;
+  input.accept = ".mid,.midi,.wav";
+  input.setAttribute("aria-label", "选择本地 MIDI 或 WAV 分轨");
+  const selectFiles = control("part-file-button", "选择分轨文件", () => input.click());
+  const clear = control("part-action", "移除本地分轨", () => {
+    stopImport();
+    resetAudio();
+    local = null;
+    settingsPanel.open = false;
+    render();
+    changed();
+  });
+  importBlock.append(
+    node(
+      "span",
+      "",
+      "选择同一版的独立 WAV，可听到每轨原声，包括人声。MIDI 按音符合成试听。文件只在浏览器里读取，不上传。"
+    ),
+    offset,
+    input,
+    selectFiles,
+    clear
+  );
+  settingsPanel.append(importBlock);
+  const save = node("a", "part-save", "下载 MIDI");
+  save.title = "保存当前所选声部，从本句开头计时，音色由播放软件决定";
+  const engine = document.querySelector('meta[name="local-parts"]')?.content;
+  function open(launch, clip, row, voice) {
+    window.Notation.openParts({
+      launch,
+      span: row ? { ...clip, section: getSpan().section } : clip,
+      url: settings.url,
+      voice,
+      cursor: row ? clip.start_s : getCursor(),
+      readSaved: row ? () => settings.library.read(clip, settings.parent, row) : null,
+      error: (text) => message(text, true),
+    });
+  }
+  const regroup = control("part-action regroup", "本机分轨", () => open(regroup, getSpan()));
+  regroup.title = "用本机模型重新分组，试听未记入这份分谱的声部。保留已存分谱。";
+  regroup.setAttribute("aria-haspopup", "dialog");
+  tools.append(source, reasons, regroup, save, settingsPanel);
+  rail.append(tabs, tools, choices);
+  area.append(rail, feedback, notice);
+  let split = false,
+    combine = false,
+    mixer,
+    model = null,
+    local = null,
+    worker,
+    loading = false,
+    loadingError = "",
+    revision = 0;
+  const selected = new Set();
+  const active = () => local || model;
+  const displayed = () =>
+    split
+      ? (active()?.parts || [])
+          .map((p, index) => ({ ...p, index }))
+          .filter((p) => !selected.size || selected.has(p.index))
+      : [];
+  function choose(value) {
+    if (value === split) return;
+    split = value;
+    if (!value) {
+      reasons.open = false;
+      settingsPanel.open = false;
+      if (selected.size) return original(mixer?.running);
+    }
+    render();
+    changed();
+  }
+  function downloadLink() {
+    save.hidden = !split || !!local || !model?.parts?.length || !model.midiUrl;
+    if (save.hidden) {
+      save.removeAttribute("href");
+      return;
+    }
+    const query = Array.from(selected, (i) => "part=" + i).join("&");
+    save.href = model.midiUrl + (query ? "?" + query : "");
+    save.download = "";
+  }
+  function message(text, error = false) {
+    feedback.textContent = text;
+    feedback.classList.toggle("error", error);
+  }
+  function resetAudio() {
+    selected.clear();
+    combine = false;
+    levels.open = false;
+    levelBody.replaceChildren();
+    mixer?.reset();
+    message("");
+  }
+  function player() {
+    if (!mixer) {
+      mixer = new window.PartMixer({
+        original: settings.audio,
+        progress(t) {
+          updateSource();
+          progress(t);
+        },
+        message,
+        release() {
+          if (!selected.size) return;
+          selected.clear();
+          levels.open = false;
+          mark();
+          changed();
+        },
+      });
+    }
+    return mixer;
+  }
+  const cursor = () => mixer?.time ?? getCursor();
+  function play(t = getCursor(), loop = getLoop()) {
+    if (!selected.size) return;
+    const span = getSpan();
+    // 原来由听评室底栏或总览控制的播放必须停止，不能只把原声隐藏。
+    settings.audio.pause();
+    if (settings.audio.hasAttribute("src")) settings.stopOriginal?.();
+    player().start(active(), Array.from(selected), span, t, loop);
+  }
+  function original(resume = true) {
+    const t = cursor(),
+      span = getSpan();
+    mixer?.pause();
+    selected.clear();
+    levels.open = false;
+    render();
+    changed();
+    if (resume) settings.play(span, t >= span.end_s - 0.035 ? span.start_s : t);
+  }
+  function focusAfter(key) {
+    if (key) choices.querySelector('[data-key="' + key + '"]')?.focus({ preventScroll: true });
+  }
+  function mode(multi) {
+    if (combine === multi) return;
+    combine = multi;
+    if (!multi && selected.size > 1) {
+      const last = Array.from(selected).at(-1);
+      return listen([last], "solo", !!mixer?.running);
+    }
+    mark();
+  }
+  function select(i) {
+    if (combine) {
+      const next = new Set(selected);
+      if (next.has(i)) next.delete(i);
+      else next.add(i);
+      listen([...next], String(i));
+    } else if (selected.has(i) && mixer?.running) {
+      mixer.pause();
+    } else listen([i], String(i));
+  }
+  function listen(indices, focus, resume = true) {
+    const before = split;
+    const running = mixer?.running || !settings.audio.paused;
+    const span = getSpan();
+    let t = cursor();
+    split = true;
+    selected.clear();
+    indices.forEach((i) => selected.add(i));
+    if (!indices.length) {
+      mixer?.pause();
+      levels.open = false;
+    } else {
+      if (t >= span.end_s - 0.035 || t < span.start_s) t = span.start_s;
+      const tracks = indices.map((i) => active().parts[i]);
+      if (tracks.every((p) => p.entry_s != null || (p.fileIndex == null && p.notes.length))) {
+        const first = Math.min(...tracks.map((p) => p.entry_s ?? p.notes[0].start_s));
+        const solo = !combine && tracks.length === 1;
+        const passed =
+          solo &&
+          (tracks[0].release_s != null
+            ? tracks[0].release_s <= t
+            : tracks[0].notes.every((n) => n.end_s <= t));
+        if (passed || (solo && first > t + 0.5) || (!running && t === span.start_s))
+          t = Math.max(span.start_s, first - 0.18);
+      }
+      if (resume) {
+        if (!mixer?.switchVoices(indices, t)) play(t);
+      } else progress(t);
+    }
+    if (before) mark();
+    else render();
+    focusAfter(focus);
+    changed();
+  }
+  function faders() {
+    levelBody.replaceChildren();
+    if (!levels.open || !selected.size) return;
+    for (const i of Array.from(selected).sort((a, b) => a - b)) {
+      const name = active().parts[i].name;
+      const row = node("label", "part-fader");
+      row.dataset.voice = i % 6;
+      const input = node("input", "");
+      input.type = "range";
+      input.min = 0;
+      input.max = 100;
+      input.step = 1;
+      input.value = String(Math.round(player().volume(i) * 100));
+      input.style.setProperty("--fader-fill", input.value + "%");
+      input.setAttribute("aria-label", name + "音量");
+      const value = node("output", "", input.value + "%");
+      input.addEventListener("input", () => {
+        value.value = input.value + "%";
+        input.style.setProperty("--fader-fill", input.value + "%");
+        player().volume(i, Number(input.value) / 100);
+      });
+      row.append(node("span", "", name), input, value);
+      levelBody.append(row);
+    }
+  }
+  levels.addEventListener("toggle", faders);
+  function audioSource() {
+    return model?.method === "demucs"
+      ? "Demucs 本机分离"
+      : model?.method === "score"
+        ? "乐谱引导分离"
+        : "混音分离估计";
+  }
+  function updateSource() {
+    if (!local && model)
+      source.textContent =
+        selected.size || model.groups ? audioSource() + " · 可能串音" : "混音听辨";
+  }
+  function mark() {
+    downloadLink();
+    choices.dataset.mode = combine ? "multi" : "solo";
+    for (const b of choices.querySelectorAll("button[data-key]")) {
+      const key = b.dataset.key;
+      const pressed =
+        key === "solo"
+          ? !combine
+          : key === "multi"
+            ? combine
+            : key === "original"
+              ? !selected.size
+              : key === "backing"
+                ? null
+                : selected.has(Number(key));
+      if (pressed !== null) b.setAttribute("aria-pressed", String(pressed));
+    }
+    const a = choices.querySelector(".part-caption");
+    if (a) a.textContent = combine ? "点选要合听的声部" : "点名称独听";
+    levels.hidden = !selected.size;
+    updateSource();
+    if (!selected.size) levels.open = false;
+    faders();
+  }
+  function instrumentList(data) {
+    const all = data.parts;
+    const option = (key, text, action, cls = "part-choice") => {
+      const item = control(cls, text, action);
+      item.dataset.key = key;
+      return item;
+    };
+    const modes = node("div", "part-modes");
+    modes.setAttribute("role", "group");
+    modes.setAttribute("aria-label", "声部试听方式");
+    if (all.length > 1) {
+      modes.append(
+        option("solo", "独听", () => mode(false), "part-mode"),
+        option("multi", "组合", () => mode(true), "part-mode")
+      );
+      choices.append(modes);
+    }
+    const full = option("original", "原曲", () => {
+      if (!selected.size && !settings.audio.paused) settings.audio.pause();
+      else {
+        original();
+        focusAfter("original");
+      }
+    });
+    full.title = "回到原曲，合看全部声部";
+    choices.append(full);
+    const backing = [];
+    all.forEach((part, index) => {
+      const item = option(String(index), part.name, () => select(index));
+      item.dataset.index = index;
+      item.dataset.voice = index % 6;
+      const category =
+        !local &&
+        /^(?:低音|中音|高音)?(?:拨弦|弹拨|拉弦|弦乐|管乐|木管|铜管|键盘|打击)(?:声部|乐器|组)?$/.test(
+          part.name
+        );
+      const note = local
+        ? part.instrument
+        : category
+          ? "具体乐器待确认"
+          : part.confidence === "medium"
+            ? "待确认"
+            : "";
+      if (note && note !== part.name && note !== "GM · " + part.name) {
+        item.append(node("small", "part-qualification", note));
+        item.setAttribute("aria-label", part.name);
+        item.setAttribute("aria-description", note);
+      }
+      if (
+        !/唱|[人男女童]声|和声|和音|哼鸣|vocal|choir|voice|合声|\bvox\b/i.test(
+          part.name + " " + (part.instrument || "")
+        )
+      )
+        backing.push(index);
+      item.title = ["试听" + part.name, note, part.timbre].filter(Boolean).join(" · ");
+      choices.append(item);
+    });
+    if (backing.length && backing.length < all.length) {
+      const button = option(
+        "backing",
+        "只听伴奏",
+        () => {
+          combine = true;
+          listen(backing, "backing");
+        },
+        "part-backing"
+      );
+      button.title = "选中已列出的器乐声部，略去人声";
+      choices.append(button);
+    }
+    choices.append(node("span", "part-caption"), levels);
+    mark();
+  }
+  function render() {
+    overview.setAttribute("aria-pressed", String(!split));
+    separated.setAttribute("aria-pressed", String(split));
+    const data = active();
+    const count = data?.parts.length || 0;
+    const saved = !count && !settings.inDialog ? settings.library?.list(getSpan()) || [] : [];
+    separated.dataset.count = count || (saved.length ? saved.length + " 段" : "");
+    choices.hidden = !count;
+    choices.replaceChildren();
+    if (count) instrumentList(data);
+    source.textContent = data ? (local ? "本地分轨" : "混音听辨") : "";
+    updateSource();
+    source.hidden = !data;
+    reasons.hidden = !model || !!local || !!model.groups;
+    regroup.hidden = !engine || settings.inDialog || !count || !!local || !model || !!model.groups;
+    clear.hidden = !local;
+    downloadLink();
+    if (model && !model.groups) {
+      detail.replaceChildren(
+        ...model.parts.map((p) => {
+          const line = node("p", "");
+          line.append(
+            node(
+              "strong",
+              "",
+              p.name + " · " + (p.confidence === "high" ? "把握较高" : "把握中等")
+            ),
+            document.createTextNode(p.timbre)
+          );
+          return line;
+        }),
+        node("p", "", model.uncertainty),
+        node(
+          "p",
+          "",
+          "试听从这段混音里估计各声部，重叠的音高、混响和呼吸可能串入别的轨。导入独立 WAV 可直接听每条原轨。"
+        ),
+        model.parts.length
+          ? node("p", "", "MIDI 保存当前显示的声部，从本句开头计时。回放音色由播放软件决定。")
+          : node("span", "")
+      );
+    }
+    notice.replaceChildren();
+    if (split && !count && settings.inDialog && !loading && !model && !local) {
+      notice.append("未加载独立声部，当前仍显示混音总谱。");
+    } else if (split && !count && !settings.inDialog) {
+      const span = getSpan();
+      const long = span.end_s - span.start_s > 30;
+      if (!loading && saved.length) {
+        const rows = node("div", "saved-parts");
+        rows.append(
+          node("strong", "", "已存乐句"),
+          node("span", "", "点乐器或人声独听，点时间看分谱")
+        );
+        for (const row of saved) {
+          const { excerpt, instruments } = row;
+          const span = node("div", "saved-part");
+          const time = control(
+            "saved-time",
+            clock(excerpt.start_s) + " – " + clock(excerpt.end_s),
+            () => open(time, excerpt, row)
+          );
+          time.title = "打开这句的乐器分谱";
+          time.setAttribute("aria-haspopup", "dialog");
+          span.append(time);
+          instruments.forEach((name, i) => {
+            const part = control("part-choice", name, () => open(part, excerpt, row, i));
+            part.dataset.voice = i % 6;
+            part.title = "独听" + name + " · " + time.textContent;
+            part.setAttribute("aria-label", part.title);
+            part.setAttribute("aria-haspopup", "dialog");
+            span.append(part);
+          });
+          const link = node("a", "saved-link", "听评室 ↗");
+          link.href = "?view=astra&job=" + encodeURIComponent(row.id);
+          link.target = "_blank";
+          link.rel = "noopener";
+          link.title = "在新标签页看这份分谱";
+          span.append(link);
+          rows.append(span);
+        }
+        notice.append(rows);
+      }
+      if (
+        engine &&
+        !loading &&
+        span.end_s - span.start_s >= 0.5 &&
+        settings.url?.endsWith("/note-trace")
+      ) {
+        const launch = control(
+          "button primary",
+          long ? "本机分离 · 从游标起 20 秒" : "本机分离这段",
+          () => open(launch, span)
+        );
+        launch.setAttribute("aria-haspopup", "dialog");
+        notice.append(launch, node("span", "", "仅在本机处理，不消耗额度。"));
+      }
+      if (loading) notice.append("正在读取分谱…");
+      else if (loadingError)
+        notice.append(
+          loadingError,
+          control("part-action", "重试读取", () => refresh(true))
+        );
+      else if (model) notice.append("这个乐句没有能可靠归属的音符，保留总谱。", model.uncertainty);
+      else if (settings.requestParts && span.end_s - span.start_s >= 0.5) {
+        const ask = control("part-action", "预览分谱用量", async () => {
+          settings.audio.pause();
+          const start = long
+            ? Math.min(Math.max(span.start_s, getCursor()), span.end_s - 0.5)
+            : span.start_s;
+          const clip = {
+            artifact_id: span.artifact_id,
+            start_s: start,
+            end_s: long ? Math.min(span.end_s, start + 20) : span.end_s,
+          };
+          if (document.fullscreenElement === host) await document.exitFullscreen();
+          settings.requestParts(clip, ask);
+        });
+        notice.append(
+          node(
+            "span",
+            "",
+            long
+              ? "从游标起听辨最多 20 秒。先核对选段，再确认是否发送给 Astra。"
+              : "Astra 可听辨这段 " +
+                  (span.end_s - span.start_s).toFixed(1) +
+                  " 秒的混音。确认前不会外发。"
+          ),
+          ask
+        );
+      } else if (!engine && !saved.length)
+        notice.append("可导入同一版的独立分轨。当前仍显示混音总谱。");
+    }
+  }
+  async function refresh(keepSplit = false) {
+    const ticket = ++revision;
+    stopImport();
+    resetAudio();
+    const span = getSpan();
+    model = null;
+    local = null;
+    loadingError = "";
+    split = keepSplit;
+    reasons.open = false;
+    settingsPanel.open = false;
+    offset.value = "song";
+    loading = !!settings.readParts;
+    render();
+    if (!settings.readParts) return;
+    try {
+      const record = await settings.readParts(span);
+      if (ticket !== revision || !host.isConnected) return;
+      model = record;
+    } catch {
+      if (ticket !== revision || !host.isConnected) return;
+      loadingError = "未能读取已保存的分谱。";
+    }
+    if (ticket !== revision || !host.isConnected) return;
+    loading = false;
+    render();
+    if (split) changed();
+    if (model?.parts?.[settings.initialVoice]) select(settings.initialVoice);
+  }
+  function stopImport() {
+    worker?.terminate();
+    worker = null;
+    offset.disabled = false;
+    selectFiles.disabled = false;
+    selectFiles.textContent = "选择分轨文件";
+    input.value = "";
+  }
+  input.addEventListener("change", () => {
+    const files = Array.from(input.files);
+    if (!files.length) return;
+    stopImport();
+    const span = getSpan();
+    const start = span.start_s,
+      end = span.end_s,
+      fileStart = offset.value === "phrase" ? start : 0;
+    const fail = (msg) => {
+      stopImport();
+      notice.textContent = msg;
+    };
+    if (files.length > 12) return fail("一次最多选择 12 个分轨文件。");
+    try {
+      worker = new Worker("/ui/stems.js");
+      offset.disabled = true;
+      selectFiles.disabled = true;
+      selectFiles.textContent = "正在读谱…";
+      worker.onmessage = ({ data }) => {
+        if (data.error) return fail(data.error);
+        stopImport();
+        resetAudio();
+        local = { ...data, files, offset: fileStart };
+        settingsPanel.open = false;
+        split = true;
+        render();
+        changed();
+        if (data.warning) notice.textContent = data.warning;
+      };
+      worker.onerror = () => fail("浏览器未能读取分轨，请检查文件或重新选择。");
+      worker.postMessage({ files, start, end, offset: fileStart });
+    } catch {
+      fail("当前浏览器无法在本地处理这些分轨。");
+    }
+  });
+  reasons.addEventListener("toggle", () => {
+    if (reasons.open) settingsPanel.open = false;
+  });
+  settingsPanel.addEventListener("toggle", () => {
+    if (settingsPanel.open) reasons.open = false;
+  });
+  function legend() {
+    if (!active()?.parts.length) return "混音音高估计 · 按秒排布，点音符听原声";
+    if (!selected.size) return (split ? "合看分谱" : "总谱") + " · 播放原曲，点乐器或人声独听";
+    const parts = Array.from(selected, (i) => active().parts[i]);
+    const kinds = local
+      ? Array.from(
+          new Set(parts.map((p) => (p.fileIndex != null ? "WAV 原轨" : "MIDI 合成")))
+        ).join(" + ")
+      : audioSource() + " · 可能串音";
+    return (
+      (parts.length === 1 ? "独听 " + parts[0].name : parts.length + " 个声部合听") + " · " + kinds
+    );
+  }
+  return {
+    area,
+    refresh,
+    displayed,
+    select,
+    legend,
+    get selected() {
+      return selected.size > 0;
+    },
+    get running() {
+      return !!mixer?.running;
+    },
+    get loading() {
+      return !!mixer?.loading;
+    },
+    get time() {
+      return mixer?.time;
+    },
+    play,
+    pause: () => mixer?.pause(),
+    dispose() {
+      ++revision;
+      stopImport();
+      resetAudio();
+    },
+  };
+};
