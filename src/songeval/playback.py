@@ -149,6 +149,36 @@ def voice_response(
     )
 
 
+def _block_weights(
+    tracks: tuple[bytes, ...], blocks: int, first: int, flac: bool
+) -> str:
+    """估计各时间块的相对传输量，不预编码整段，也不保留额外的音频副本。"""
+    weights = [0] * blocks
+    for track in tracks:
+        with wave.open(io.BytesIO(track), "rb") as wav:
+            step = wav.getframerate() * BLOCK_SECONDS
+            channels = wav.getnchannels()
+            for index in range(blocks):
+                frames = min(step, wav.getnframes() - index * step)
+                if not flac or frames < 256:
+                    weights[index] += frames * channels * 2
+                    continue
+                # 每 256 帧只抽 16 帧。预测残差越小，FLAC 通常能写得越短。
+                samples = np.frombuffer(wav.readframes(step), dtype="<i2")
+                windows = samples[: frames // 256 * 256 * channels].reshape(
+                    -1, 256, channels
+                )
+                delta = np.diff(windows[:, :16].astype(np.int32), n=2, axis=1)
+                if channels == 2:
+                    # 左右声道高度相关时，编码器也可以只写一个声道和差值。
+                    side = delta[:, :, :1] - delta[:, :, 1:]
+                    delta = np.concatenate((delta, side), axis=2)
+                residual = np.abs(delta).mean(axis=(0, 1))
+                bits = np.log2(1 + 6 * np.sort(residual)[:channels]).sum()
+                weights[index] += max(256, round(bits * frames / 8))
+    return ",".join(map(str, weights[first:] + weights[:first]))
+
+
 def score_stream(
     request: Request, stems: part_audio.Stems, first: int, voice: int
 ) -> StreamingResponse:
@@ -189,6 +219,7 @@ def score_stream(
             "X-Frame-Count": str(frames),
             "X-Sample-Rate": str(rate),
             "X-Block-Seconds": str(BLOCK_SECONDS),
+            "X-Block-Weights": _block_weights(tracks, blocks, first, flac),
             "X-Voice-Codec": "flac" if flac else "wav",
         },
     )

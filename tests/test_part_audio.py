@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
+from threading import Event
 from types import SimpleNamespace
 
 import numpy as np
@@ -9,6 +10,7 @@ import pytest
 import soundfile as sf
 
 from songeval import demucs_worker, local_score, part_audio
+from songeval.media_cache import MediaCache
 from songeval.util import file_sha256
 
 
@@ -192,6 +194,77 @@ def test_worker_keeps_server_environment_private_and_limits_allocator(
     waves = part_audio._demix(part_audio.FileVersion.read(model), tone, 44100)
     assert waves.shape == (6, len(tone), 2)
     assert np.all(waves == 1)
+
+
+@pytest.mark.parametrize(("limit", "budget"), [(4, 100), (10, 12)])
+def test_temporary_clips_do_not_flush_recent_saved_scores(
+    tmp_path, monkeypatch, limit, budget
+):
+    path = tmp_path / "source.wav"
+    path.write_bytes(b"track")
+    model = part_audio.FileVersion.read(path)
+    cache = MediaCache(limit, budget, lambda s: len(s.tracks[0]))
+    monkeypatch.setattr(part_audio, "_model_version", lambda: model)
+    monkeypatch.setattr(part_audio, "_cache", cache)
+    mock = part_audio.Stems((b"pcm",), "demucs")
+    monkeypatch.setattr(part_audio, "_group_score", lambda *_: mock)
+    for i in range(4):
+        cache.get(i, lambda: mock)
+    # 刚重听过第 0 段。只要没有临时片段，已存分谱能借满全部空间。
+    assert all(cache.get_if_ready(i) for i in (1, 2, 3, 0))
+    args = (("set", "clip"), path, "")
+    tokens = [part_audio.prepare_local(*args, i, i + 1)["id"] for i in range(7)]
+    assert [cache.get_if_ready(i) for i in range(4)] == [mock, None, None, mock]
+    clips = [part_audio.local_stems(*args, token) for token in tokens]
+    assert clips == [None] * 5 + [mock, mock]
+    # 新片段实在太大时，仍须遵守绝对容量上限。
+    large = part_audio.Stems((bytes(budget),), "demucs")
+    monkeypatch.setattr(part_audio, "_group_score", lambda *_: large)
+    last = part_audio.prepare_local(*args, 10, 11)["id"]
+    assert part_audio.local_stems(*args, last) == large
+    assert cache.get_if_ready(0) is None and cache.get_if_ready(3) is None
+    assert part_audio.local_stems(*args, tokens[-1]) is None
+
+
+def test_one_temporary_score_can_wait_for_saved_score_without_parallel_workers(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "clip.wav"
+    path.write_bytes(b"local")
+    model = part_audio.FileVersion.read(path)
+    monkeypatch.setattr(part_audio, "_model_version", lambda: model)
+    waiting = Event()
+    lock = part_audio._render_lock
+    acquire = lock.acquire
+
+    def wait(*, timeout):
+        assert 0.25 < timeout <= 15
+        waiting.set()
+        return acquire(timeout=timeout)
+
+    def render(*_):
+        assert not acquire(blocking=False)
+        return part_audio.Stems((b"sample",), "demucs")
+
+    monkeypatch.setattr(part_audio, "_group_score", render)
+
+    def request(offset):
+        return part_audio.prepare_local(("set", "clip"), path, "", offset, offset + 1)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with lock:
+            monkeypatch.setattr(lock, "acquire", wait)
+            first = pool.submit(request, 0)
+            assert waiting.wait(2)
+            with pytest.raises(part_audio.Busy):
+                request(1)
+            assert not first.done()
+        assert first.result(timeout=2)["method"] == "demucs"
+    monkeypatch.setattr(lock, "acquire", lambda **_: False)
+    with pytest.raises(part_audio.Busy):
+        request(1)
+    monkeypatch.setattr(lock, "acquire", wait)
+    assert request(1)["method"] == "demucs"
 
 
 def test_model_integrity_and_fallback_are_explicit(tmp_path, monkeypatch):

@@ -18,13 +18,13 @@ For a private tailnet deployment, `compose.tailscale.yaml` instead publishes the
 app only on host loopback, disables Caddy by profile, and relies on Tailscale
 Serve for tailnet-only HTTPS. Application Basic Auth remains enabled.
 
-Version 0.5.2 also provides standalone `compose.tailnet.yaml` for trusted-device
+Version 0.5.3 also provides standalone `compose.tailnet.yaml` for trusted-device
 access without a Web password. It must not be combined with the base Compose
 file. See the passwordless procedure below; the default remote mode is unchanged.
 
 ## Account model
 
-Version 0.5.2 supports one trusted administrator account. It does not provide
+Version 0.5.3 supports one trusted administrator account. It does not provide
 registration, password recovery, per-project roles, multi-tenant isolation, or
 an audit log. Do not expose one deployment to mutually untrusted users. For
 teams, put an identity-aware proxy in front and keep the application Basic Auth
@@ -106,7 +106,7 @@ and preserves data in an explicit named volume:
 
 ```bash
 sudo ./deploy/prepare-linux.sh
-docker build --tag suno-song-evaluator:0.5.2 .
+docker build --tag suno-song-evaluator:0.5.3 .
 docker volume create song-eval-docker-run-data
 
 docker run --detach --name song-eval-docker-run \
@@ -118,7 +118,7 @@ docker run --detach --name song-eval-docker-run \
   --mount type=volume,source=song-eval-docker-run-data,target=/data \
   --mount type=bind,source="$(pwd)/audio",target=/library,readonly \
   --mount type=bind,source="$(pwd)/secrets/admin_password.txt",target=/run/secrets/song_eval_admin_password,readonly \
-  suno-song-evaluator:0.5.2 serve \
+  suno-song-evaluator:0.5.3 serve \
   --db /data/song-eval.sqlite \
   --host 0.0.0.0 --port 8765 --allow-remote \
   --allowed-host localhost \
@@ -346,7 +346,7 @@ docker run --rm -i --network none --read-only --cpus 2 \
   --tmpfs /tmp:rw,noexec,nosuid,size=48m \
   --mount "type=bind,source=$model,target=/models/song.onnx,readonly" \
   -e TMPDIR=/data -e OPENBLAS_NUM_THREADS=1 -e SONG_EVAL_DEMUCS_MODEL=/models/song.onnx \
-  --entrypoint /app/.venv/bin/python suno-song-evaluator:0.5.2-onnx \
+  --entrypoint /app/.venv/bin/python suno-song-evaluator:0.5.3-onnx \
   -I - --seconds 30 < benchmarks/verify_onnx_service.py
 ```
 
@@ -396,6 +396,16 @@ adjust levels, seek and loop without fetching more stem audio. Leave the
 score to release the buffers. Returning to the original recording uses its
 own media player and may still need the network.
 
+On a direct link to a saved score, the player gives the stems priority over
+speculative loading of the original recording. You can still choose the
+recording at any time. On fast connections the first instrument can start
+with its first block. On slower connections the player estimates how much
+audio it needs before starting. It measures completed rounds of voices
+against the relative block sizes in `X-Block-Weights`. This hint affects
+timing only. FLAC and WAV carry the same PCM samples. If the connection
+slows down abruptly during playback, the voices can pause together to
+rebuild the buffer. For uninterrupted listening, wait for **已就绪**.
+
 Preparing all parts uses more bandwidth than listening to just one opening
 note. One score holds at most six 30-second tracks (about 22 MiB of stereo
 PCM16 before compression, 44 MiB of decoded samples at 32 kHz, plus transient
@@ -403,6 +413,14 @@ decoding overhead). Older browsers and interrupted streams can still play on
 demand. **重试缓冲** restarts an interrupted transfer. Imported MIDI and WAV
 files continue to use the local player. No audio is placed in persistent
 browser storage by the application.
+
+The server caches up to ten separated excerpts within a 48 MiB audio
+budget. During a run of temporary separations, recent saved scores can
+keep up to half the space and slots. Either kind can use the entire
+cache when the other is absent. The cache is in memory and resets on restart.
+One temporary separation can wait up to 15 seconds for the active render
+to finish. Identical requests share the result. Additional distinct
+requests receive a busy response while the temporary slot is occupied.
 
 Optionally set `SONG_EVAL_WARM_PARTS` to a number from 1 through 6 to render
 the most recent saved scores sequentially on startup. The default is off.

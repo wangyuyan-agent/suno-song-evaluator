@@ -46,6 +46,7 @@ class Stems:
 
 _cache = MediaCache[Stems](10, 48 << 20, lambda c: sum(map(len, c.tracks)))
 _render_lock = threading.BoundedSemaphore(1)
+_local_slot = threading.Lock()
 
 
 def _voice(name: str) -> bool:
@@ -409,14 +410,22 @@ def prepare_local(
     key = (scope, source, digest, model, token)
 
     def compute():
-        if not _render_lock.acquire(timeout=0.25):
-            raise Busy("正在分离另一段录音，请稍后再试。")
+        # 已存分谱可能正在预热。只让一次主动分离等它做完，避免浏览器
+        # 多轮重试都碰上后台任务。同段请求由缓存合并，其他选段不排队。
+        message = "正在分离另一段录音，请稍后再试。"
+        if not _local_slot.acquire(blocking=False):
+            raise Busy(message)
         try:
-            return _group_score(model, source, digest, start, end)
+            if not _render_lock.acquire(timeout=15):
+                raise Busy(message)
+            try:
+                return _group_score(model, source, digest, start, end)
+            finally:
+                _render_lock.release()
         finally:
-            _render_lock.release()
+            _local_slot.release()
 
-    stems = _cache.get(key, compute)
+    stems = _cache.get(key, compute, temporary=True)
     return {"id": token, "parts": stems.parts, "method": stems.method}
 
 

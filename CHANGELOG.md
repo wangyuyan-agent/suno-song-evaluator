@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.5.3 - 2026-12-13
+
+- Adapt the start of multitrack playback to actual transfer speed and the
+  size of upcoming passages. A slow link can take longer to start, with
+  fewer interruptions once playback begins. All audio stays lossless.
+- Give voices priority over background loading of the original recording
+  when opening a saved score directly. Reuse the first audio block even
+  when playback is requested while the player script is still loading.
+- Let one temporary separation wait for the current saved score to finish
+  rendering during startup. This keeps a single separation worker active.
+- Keep recent saved scores available during a run of temporary separations
+  without increasing the 48 MiB audio cache.
+- Test slow connections, changes of selection during buffering, cancellation
+  and loops across a partial final block. The browser benchmark now accepts
+  a download rate on localhost and measures time spent stalled.
+
 ## 0.5.2 - 2026-12-13
 
 - Opening an instrument score with remote prebuffering enabled now prepares

@@ -57,11 +57,25 @@ class MediaCache(Generic[T]):
         self._budget = max_bytes
         self._size = size
         self._bytes = 0
-        self._ready: OrderedDict[Hashable, tuple[T, int]] = OrderedDict()
+        self._ready: OrderedDict[Hashable, tuple[T, int, bool]] = OrderedDict()
         self._loading: dict[Hashable, Future[T]] = {}
         self._lock = threading.Lock()
 
-    def get(self, key: Hashable, compute: Callable[[], T]) -> T:
+    def _evict(self, temporary: bool) -> None:
+        victim = next(iter(self._ready))
+        # 连续试听临时选段时，给最近的已存分谱留至多一半容量。
+        # 不固定分区，单一用途仍可用满缓存。普通缓存仍走常数时间的 LRU。
+        if temporary and not self._ready[victim][2]:
+            saved = [n for _, n, temp in self._ready.values() if not temp]
+            if len(saved) * 2 <= self._limit and sum(saved) * 2 <= self._budget:
+                victim = next(
+                    (k for k, (_, _, temp) in self._ready.items() if temp), victim
+                )
+        self._bytes -= self._ready.pop(victim)[1]
+
+    def get(
+        self, key: Hashable, compute: Callable[[], T], *, temporary: bool = False
+    ) -> T:
         with self._lock:
             hit = self._ready.get(key)
             if hit is not None:
@@ -82,8 +96,8 @@ class MediaCache(Generic[T]):
                         len(self._ready) >= self._limit
                         or self._bytes + size > self._budget
                     ):
-                        self._bytes -= self._ready.popitem(last=False)[1][1]
-                    self._ready[key] = value, size
+                        self._evict(temporary)
+                    self._ready[key] = value, size, temporary
                     self._bytes += size
             ticket.set_result(value)
             return value

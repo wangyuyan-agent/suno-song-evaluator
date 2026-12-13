@@ -31,8 +31,18 @@
   );
   window.addEventListener("pagehide", () => owner?.interrupt());
 
+  // 各次 import 即使复用同一模块，也可能乱序完成。让先登记的预读先接管
+  // 整谱请求，避免用户立刻点播放时又单独下载第一个声部块。
+  let rendererReady;
   function loadRenderer() {
-    return window.PartRenderer || import(document.querySelector('meta[name="part-renderer"]').content);
+    if (!rendererReady) {
+      const source = window.PartRenderer || import(document.querySelector('meta[name="part-renderer"]').content);
+      rendererReady = Promise.resolve(source).catch((error) => {
+        rendererReady = null;
+        throw error;
+      });
+    }
+    return rendererReady;
   }
 
   class PartMixer {
@@ -54,7 +64,12 @@
       const controller = new AbortController();
       const url = stemsUrl + "buffer?first=0&voice=0";
       const flac = !!document.createElement("audio").canPlayType("audio/flac");
-      const response = this.stream(url, flac, controller).catch(() => null);
+      const stream = { controller };
+      stream.response = this.stream(url, flac, controller).then((response) => {
+        // 谱面挂载前已收到的字节也要计入传输用时。
+        stream.headersAt = window.performance.now();
+        return response;
+      }, () => null);
       let pending = true;
       const change = () => { if (!window.AudioPrep.enabled()) cancel(); };
       const release = () => {
@@ -79,7 +94,7 @@
           if (!pending) return;
           if (path !== url || flac !== codec) return cancel();
           release();
-          return { response, controller };
+          return stream;
         },
       };
     }
@@ -183,7 +198,10 @@
         job.hint = setTimeout(() => {
           if (this.job === job && this.loading)
             this.message(
-              data.files ? "正在准备本地声部…" : "正在准备声部，首次分离需要几秒…"
+              data.files ? "正在准备本地声部…" :
+                this.renderer?.score?.state === "loading"
+                  ? "正在预缓冲，稍后自动播放…"
+                  : "正在准备声部，首次分离需要几秒…"
             );
         }, 160);
         // 先在用户手势里解锁 Web Audio。渲染器下载期间仍能取消或换轨。
@@ -198,6 +216,7 @@
         const buffers = await Promise.all(
           indices.map((i) => this.renderer.buffer(job, i, block, lo, hi))
         );
+        if (this.renderer?.score?.data === data) await this.renderer.score.prepare(job, from);
         if (this.job !== job) return;
         clearTimeout(job.hint);
         this.message("");
@@ -532,6 +551,8 @@ window.createPartControls = ({
   const canStream = window.PartMixer.streaming;
   function showBuffer(state, percent) {
     const count = active().parts.length;
+    if (settings.prepareOriginal && (state === "ready" || state === "error") &&
+        state !== buffering.dataset.state) prep.soon(host, settings.prepareOriginal);
     buffering.hidden = !split;
     buffering.dataset.state = state;
     buffering.style.setProperty("--loaded", percent + "%");
@@ -756,6 +777,7 @@ window.createPartControls = ({
       }
     });
     full.title = "回到原曲，合看全部声部";
+    if (settings.prepareOriginal) prep.intent(full, settings.prepareOriginal);
     choices.append(full);
     const backing = [];
     all.forEach((part, index) => {

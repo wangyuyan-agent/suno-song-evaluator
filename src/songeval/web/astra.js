@@ -165,6 +165,9 @@ window.createAstraWorkspace = ({
         library,
         readParts: (segment) => direct || library.read(segment, parent),
         openParts: !!direct,
+        prepareOriginal: direct?.queuedScore ? () => {
+          if (navigator.onLine !== false) prepare(span);
+        } : null,
         requestParts: direct
           ? null
           : (clip, trigger) =>
@@ -190,6 +193,8 @@ window.createAstraWorkspace = ({
         url: trace(span),
         active: () => (current?.artifact_id === span.artifact_id ? current : null),
       });
+      // 分谱先拿到带宽。选中原曲或声部准备好之后再预读录音。
+      if (direct?.queuedScore) return panel;
       if (follow || direct) prep.soon(panel, () => prepare(span), direct ? 5 : 60);
       return prep.intent(panel, () => prepare(span));
     };
@@ -667,7 +672,7 @@ window.createAstraWorkspace = ({
           saved.instruments?.length ? base + "/jobs/" + encodeURIComponent(id) + "/parts/" : null
         );
         // 页面首次打开时播放器还未挂载。用已知的选段位置提前准备原曲。
-        if (saved.excerpt) prep.soon(player, () => {
+        if (saved.excerpt && !queuedScore) prep.soon(player, () => {
           if (ticket === epoch) prepare(saved.excerpt);
         }, 5);
       }

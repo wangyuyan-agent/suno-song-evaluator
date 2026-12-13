@@ -11,6 +11,8 @@ async (anchor) => {
   const mobile = opts.get("viewport") === "mobile";
   const early = opts.get("early") === "1";
   const wan = local && opts.get("wan") === "1";
+  const rate = wan ? Number(opts.get("rate") || 750000) : null;
+  if (wan && (!Number.isSafeInteger(rate) || rate <= 0)) throw Error("rate 应为每秒下载字节数");
   const hold = Math.max(0, Math.min(24, Number(opts.get("hold") || 0)));
   const settle = Math.max(0, Math.min(10000, Number(opts.get("settle") || 0)));
   const data = await (await anchor.request.get(project + "/workspace-context?compact=true")).json();
@@ -44,7 +46,7 @@ async (anchor) => {
         const cdp = await context.newCDPSession(page);
         await cdp.send("Network.enable");
         await cdp.send("Network.emulateNetworkConditions", {
-          offline: false, latency: 165, downloadThroughput: 750000, uploadThroughput: 500000,
+          offline: false, latency: 165, downloadThroughput: rate, uploadThroughput: 500000,
         });
       }
       await page.addInitScript(() => {
@@ -222,13 +224,17 @@ async (anchor) => {
         .filter((r) => r.name.includes("/buffer?"))
         .map((r) => ({ at: r.startTime, bytes: r.encodedBodySize })));
       const stalls = trace.states.filter(([s]) => s === "suspended");
+      const stalledMs = stalls.reduce((sum, [, at]) => {
+        const resumed = trace.states.find(([s, t]) => t > at && s === "running");
+        return sum + ((resumed?.[1] ?? at) - at);
+      }, 0);
       Object.assign(stats, {
         loadMs: Math.round(trace.ready - (resources[0]?.at ?? trace.begin)),
         visibleWaitMs: Math.round(trace.ready - trace.begin),
         clickToSampleMs: Math.round(trace.firstAudio),
         streamBytes: resources.reduce((sum, r) => sum + r.bytes, 0), starts: trace.starts.length,
         requests: requests.length, afterReady: requests.filter((r) => r.offline).length,
-        stalls: stalls.length, maxSwitchMs: Math.max(0, ...stats.latency),
+        stalls: stalls.length, stalledMs: Math.round(stalledMs), maxSwitchMs: Math.max(0, ...stats.latency),
       });
       check(!errors.length, "页面异常 " + errors.join(", "));
       check(!trace.plays && stats.peakRms > 1e-5, "没有真实样本或原曲叠播");
@@ -241,5 +247,5 @@ async (anchor) => {
       await context.close();
     }
   }
-  return { mobile, early, wan, hold, settle, results };
+  return { mobile, early, wan, rate, hold, settle, results };
 }

@@ -134,6 +134,13 @@ def test_score_stream_is_time_ordered_lossless_and_complete(
         assert int(response.headers["x-block-seconds"]) == playback.BLOCK_SECONDS
         stream = io.BytesIO(response.content)
         blocks = (frames + step - 1) // step
+        weights = [int(n) for n in response.headers["x-block-weights"].split(",")]
+        assert len(weights) == blocks and min(weights) > 0
+        if codec == "wav":
+            sizes = [step, tail, step] if tail else [step, step]
+            assert weights == [size * voices * channels * 2 for size in sizes]
+        elif tail:
+            assert weights[1] < min(weights[0], weights[2])
         for n in range(blocks * voices):
             index, block, length = struct.unpack(">BBI", stream.read(6))
             assert index == (voices - 1 + n) % voices
@@ -149,6 +156,21 @@ def test_score_stream_is_time_ordered_lossless_and_complete(
         assert stream.read() == b""
         assert client.get(f"/buffer?first={blocks}&voice=0").status_code == 416
         assert client.get(f"/buffer?first=0&voice={voices}").status_code == 404
+
+
+def test_flac_weights_follow_transmission_order_and_signal_complexity():
+    rate = playback.part_audio.RATE
+    step = playback.BLOCK_SECONDS * rate
+    audio = np.zeros((step * 2, 2), dtype=np.int16)
+    audio[step:] = np.random.default_rng(3).integers(-2000, 2000, (step, 2))
+    out = io.BytesIO()
+    sf.write(out, audio, rate, format="WAV", subtype="PCM_16")
+    track = out.getvalue()
+    quiet, loud = map(int, playback._block_weights((track,), 2, 0, True).split(","))
+    assert 0 < quiet < loud
+    assert (
+        playback._block_weights((track, track), 2, 1, True) == f"{2 * loud},{2 * quiet}"
+    )
 
 
 @pytest.mark.parametrize("n", ["0", "-1", "7", "all"])

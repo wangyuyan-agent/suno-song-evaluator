@@ -17,6 +17,7 @@ class ScoreBuffer {
     this.tracks = [];
     this.chunks = Array.from({ length: this.count }, () => []);
     this.waiting = new Map();
+    this.checks = new Set();
     this.received = 0;
     this.state = "loading";
   }
@@ -35,12 +36,75 @@ class ScoreBuffer {
     }
     return this.waiting.get(key).promise;
   }
+  // 以一轮（同一时段的全部声部）为单位估算余量。只计算收到响应之后的耗时，
+  // 以免把首次分离的推理时间当成网速。最后一个声部到达时才算这一轮收齐。
+  async prepare(job, position, recovering = false) {
+    // 连续出现意外断流时只再等一次，网络恢复后不再反复停顿。
+    if (recovering && job.underruns > 1) return this.loaded;
+    const { player } = this.renderer;
+    const step = this.step, offset = position - job.start;
+    const block = Math.floor((offset + 1e-6) / step);
+    const order = (block - this.first + this.total) % this.total;
+    const limit = !job.loop && block >= this.first ? this.total - this.first : this.total;
+    // 从游标预缓冲时，最后一轮可能不足两秒。跨尾循环须按实际长度算。
+    const boundary = (i) => {
+      const k = this.first + i;
+      return k % this.total * step + (k >= this.total ? this.seconds : 0);
+    };
+    const cursor = offset + (block < this.first ? this.seconds : 0);
+    const fast = step * 1000 * 0.3;
+    const margin = recovering ? 1000 : 320;
+    while (this.state === "loading" && player.job === job && this.received) {
+      const groups = Math.floor(this.received / this.count);
+      if (groups >= limit || order > groups) return;
+      const now = window.performance.now();
+      // 首包可能是很短的休止。按最重的一轮估算，快网才直接起播。
+      if (!recovering && !groups && order === 0 && offset - block * step < step * 0.65) {
+        const scale = this.peakBytes ? this.peakBytes / this.bytes : this.count / this.received;
+        if ((now - this.times[0]) * scale < fast) return;
+      }
+      if (groups > order && this.times.length > groups) {
+        const start = Math.max(0, groups - 3);
+        const units = this.weights.slice(start, groups).reduce((a, b) => a + b, 0);
+        const elapsed = this.times[groups] - this.times[start];
+        const pace = elapsed / units;
+        const recent = (this.times[groups] - this.times[groups - 1]) / this.weights[groups - 1];
+        // 连接刚建立时可能有突发流量。中等网速先看第二轮，明显降速再观察一轮。
+        const bytes = this.ends[groups] - this.ends[start];
+        // 突然降速常从最后一条乐器开始。一整轮的平均值可能还看不出变化。
+        if (this.packetMs > 250 && this.packetMs / this.packetBytes > 1.5 * elapsed / bytes)
+          this.slowGroup = groups;
+        const stable = this.slowGroup !== groups && (groups === 1
+          ? pace * Math.max(...this.weights) < fast
+          : recent <= pace * 1.1);
+        // 只扣除已经收到的部分，网络中断时不能把空等的时间当作进度。
+        const age = now - this.times[groups];
+        const partial = this.bytes - this.ends[groups];
+        const credit = partial * elapsed / bytes;
+        let due = margin - Math.min(age, credit);
+        // 逐轮检查能否赶上播放点，防止安静的尾声掩盖下一小节的带宽需求。
+        let safe = (stable || groups >= limit - 1) && (boundary(groups) - cursor) * 1000 > margin + age;
+        for (let i = groups; safe && i < limit; i++) {
+          due += this.weights[i] * pace * 1.06;
+          safe = due < (boundary(i) - cursor) * 1000;
+        }
+        if (safe) return;
+      }
+      await new Promise((resolve) => this.checks.add(resolve));
+    }
+  }
+  recheck() {
+    for (const done of this.checks) done();
+    this.checks.clear();
+    this.checkedBytes = this.bytes;
+  }
   finish(state) {
     clearTimeout(this.timeout);
     this.state = state;
     if (state !== "ready") this.controller.abort();
     for (const item of this.waiting.values()) item.resolve(null);
     this.waiting.clear();
+    this.recheck();
     if (state !== "closed") this.report(state, state === "ready" ? 100 : 0);
   }
   close() {
@@ -93,6 +157,15 @@ class ScoreBuffer {
     this.data.method = method;
     this.total = Math.ceil(frames / (this.step * rate));
     const reader = response.body.getReader();
+    const weights = (get("Block-Weights") || "").split(",").map(Number);
+    const valid = weights.length === this.total && weights.every((n) => Number.isSafeInteger(n) && n > 0);
+    this.weights = valid ? weights : Array(this.total).fill(1);
+    this.peakBytes = valid ? Math.max(...weights) : 0;
+    this.bytes = this.checkedBytes = 0;
+    this.ends = [0];
+    this.times = [pending?.headersAt ?? window.performance.now()];
+    this.slowGroup = null;
+    let packetStart = this.times[0];
     let unread = new Uint8Array();
     // fetch 交付的字节边界与音频帧无关，既可拆开头部，也可跨越多个声部。
     const read = async (size) => {
@@ -110,6 +183,10 @@ class ScoreBuffer {
         out.set(unread.subarray(0, n), cursor);
         unread = unread.subarray(n);
         cursor += n;
+        this.bytes += n;
+        // 慢网下一个大声部包可能需要数秒。每多到 16 KiB 就可重估，
+        // 无需定时轮询，也不必等到下个声部完全解码才恢复已有的音频。
+        if (this.checks.size && this.bytes - this.checkedBytes >= 16384) this.recheck();
       }
       return out.buffer;
     };
@@ -124,7 +201,16 @@ class ScoreBuffer {
             length < 4 || length > 512 * 1024)
           throw Error("声部传输顺序异常");
         const raw = await read(length);
-        if (order < this.received) continue; // 切换到 WAV 时复用已经解码的块。
+        const now = window.performance.now();
+        this.packetMs = now - packetStart;
+        this.packetBytes = length + 6;
+        packetStart = now;
+        if ((order + 1) % this.count === 0) this.ends.push(this.bytes);
+        if (order < this.received) {
+          // 切换到 WAV 时复用已解码的块，但重新测量传输速度。
+          if ((order + 1) % this.count === 0) this.times.push(window.performance.now());
+          continue;
+        }
         const clip = await decoder.decodeAudioData(raw);
         if (signal.aborted) return;
         if (clip.sampleRate !== rate || ![1, 2].includes(clip.numberOfChannels) ||
@@ -137,6 +223,8 @@ class ScoreBuffer {
         this.waiting.get(key)?.resolve(clip);
         this.waiting.delete(key);
         this.received++;
+        if (this.received % this.count === 0) this.times.push(window.performance.now());
+        this.recheck();
         if (order >= size - this.count) this.join(decoder, id, rate, frames);
         if (this.received < size) this.report("loading", Math.floor(100 * this.received / size));
       }
@@ -379,6 +467,7 @@ window.PartRenderer = class PartRenderer {
       job.waiting ??= new Set();
       job.waiting.add(channel);
       if (job.waiting.size === 1) {
+        job.underruns = (job.underruns || 0) + 1;
         this.player.message("正在缓冲声部…");
         this.context.suspend().catch(() => {});
       }
@@ -403,6 +492,8 @@ window.PartRenderer = class PartRenderer {
       if (remote && !full && !initial && channel.scheduled)
         this.guard(job, channel, job.at + elapsed);
       const piece = full || initial || (await this.buffer(job, id, chunk.block, chunk.lo, chunk.hi));
+      if (job.waiting?.has(channel) && this.score?.data === job.data)
+        await this.score.prepare(job, position, true);
       this.unguard(job, channel);
       if (!live()) return;
       full ||= this.score?.tracks[id];

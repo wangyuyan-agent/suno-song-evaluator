@@ -4,7 +4,7 @@ services:
   app:
     build:
       context: .
-    image: suno-song-evaluator:0.5.2
+    image: suno-song-evaluator:0.5.3
     command:
       - serve
       - --db

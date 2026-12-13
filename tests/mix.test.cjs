@@ -74,6 +74,7 @@ function session(get = reply, block = 0) {
     decodeAudioData: async (x) => x,
   };
   const window = {
+    performance: { now: () => performance.now() },
     AudioPrep: { block, enabled: () => !!block },
     addEventListener: (name, fn) => (events[name] = fn),
     removeEventListener: (name, fn) => { if (events[name] === fn) delete events[name]; },
@@ -488,7 +489,7 @@ function mockStream(chunks, codec = "flac", count = 3) {
     "X-Voice-Count": String(count), "X-Voice-Codec": codec, "X-Block-Seconds": "2",
   } });
 }
-function mockScore(get, count = 3) {
+function mockScore(get, count = 3, frames = 136000) {
   const env = session(get, 2);
   env.data.parts = Array.from({ length: count }, (_, id) => ({ name: "声部" + id }));
   env.window.OfflineAudioContext = class {
@@ -500,7 +501,7 @@ function mockScore(get, count = 3) {
     async decodeAudioData(raw) {
       const [id, k, magic] = new Uint8Array(raw);
       if (magic !== 7) throw new DOMException("不支持 FLAC", "EncodingError");
-      const audio = this.createBuffer(2, k === 2 ? 8000 : 64000, 32000);
+      const audio = this.createBuffer(2, Math.min(64000, frames - k * 64000), 32000);
       for (let c = 0; c < 2; c++) audio.getChannelData(c).fill(100 * c + 10 * id + k);
       return audio;
     }
@@ -562,6 +563,28 @@ test("分谱在用户点击前整段准备完毕，顺序从游标和首选轨�
   assert.ok(calls[0][1].aborted);
 });
 
+test("脚本即将载完时抢先点播放，先接管同一条流，不再单独下载首块", async () => {
+  const { mixer: m, window, data, starts, calls, errors } = mockScore((path) =>
+    path.includes("/buffer?") ? mockStream(packets) : reply()
+  );
+  data.queuedScore = window.PartMixer.preload(data.stemsUrl);
+  // 模拟第一次加载还没通知预读方，点击方却已能看到渲染器的时序。
+  const Renderer = window.PartRenderer;
+  let finish;
+  window.PartRenderer = new Promise((resolve) => { finish = resolve; });
+  const loading = m.prebuffer(data, bufferSpan, 0, 0, () => {});
+  window.PartRenderer = Renderer;
+  const playing = m.start(data, [0], bufferSpan, 60, false);
+  await nextTick();
+  finish(Renderer);
+  await Promise.all([loading, playing]);
+  assert.deepEqual(calls.map(([url]) => url), ["/clips/buffer?first=0&voice=0"]);
+  assert.equal(m.renderer.score.state, "ready");
+  assert.equal(starts.length, 1);
+  assert.deepEqual(errors, []);
+  m.reset();
+});
+
 test("缓冲中第一块到达即可起播，切走时不再发按需请求", async () => {
   for (const cancel of [true, false]) {
     let controller;
@@ -591,6 +614,123 @@ test("缓冲中第一块到达即可起播，切走时不再发按需请求", as
     assert.deepEqual(errors, []);
     m.reset();
   }
+});
+
+function timedScore(weights, first = 0, groups = 3) {
+  let controller, now = 0;
+  const frames = (groups - 1) * 64000 + 8000;
+  const range = { start_s: 60, end_s: 60 + frames / 32000 };
+  const env = mockScore(() => {
+    const headers = mockStream([]).headers;
+    headers.set("X-Frame-Count", String(frames));
+    if (weights) headers.set("X-Block-Weights", weights);
+    return new Response(new ReadableStream({ start(c) { controller = c; } }), { headers });
+  }, 3, frames);
+  env.window.performance.now = () => now;
+  const loading = env.mixer.prebuffer(env.data, range, first, 0, () => {});
+  let n = first * 3;
+  async function receive(ms, count = 3, last = false) {
+    now = ms;
+    for (let i = 0; i < count; i++, n++)
+      controller.enqueue(mockPacket(n % 3, Math.floor(n / 3) % groups));
+    if (last) controller.close();
+    await nextTick();
+  }
+  return { ...env, range, loading, receive };
+}
+
+test("最后一轨先降速时即使两轮均值还很快也要继续观察", async () => {
+  const { mixer: m, data, range, loading, receive, starts } = timedScore("30,30,30,30,3", 0, 5);
+  const playing = m.start(data, [0], range, 60, false);
+  await nextTick();
+  for (const ms of [300, 600, 900, 1050, 1200, 1900]) await receive(ms, 1);
+  assert.equal(starts.length, 0);
+  await receive(4100);
+  assert.equal(starts.length, 0);
+  await receive(6300);
+  await receive(6500, 3, true);
+  await Promise.all([loading, playing]);
+  assert.equal(starts.length, 1);
+  m.reset();
+});
+
+test("慢网按各轮大小等待，无有效权重时保守估算，不额外请求音频", async () => {
+  for (const weights of ["100,100,12", null, "100,100,-1", "100,0", "bad"]) {
+    const { mixer: m, data, loading, receive, starts, calls, errors } = timedScore(weights);
+    const playing = m.start(data, [0], bufferSpan, 60, false);
+    await nextTick();
+    await receive(700, 1);
+    assert.equal(starts.length, 0);
+    await receive(3900, 2);
+    assert.equal(starts.length, 0);
+    await receive(7800);
+    assert.equal(starts.length, weights === "100,100,12" ? 1 : 0);
+    await receive(8300, 3, true);
+    await Promise.all([loading, playing]);
+    assert.equal(starts.length, 1);
+    assert.equal(calls.length, 1);
+    assert.deepEqual(errors, []);
+    m.reset();
+  }
+});
+
+test("跨尾循环仅计算实际尾长，缓冲中更换选择或暂停后不误播", async () => {
+  for (const action of ["change", "pause", "reset"]) {
+    const { mixer: m, data, loading, receive, starts, calls, errors } = timedScore(null, 2);
+    await nextTick();
+    const playing = m.start(data, [0], bufferSpan, 64, true);
+    await nextTick();
+    await receive(1900);
+    await receive(3800);
+    assert.equal(starts.length, 0);
+    if (action === "reset") m.reset();
+    else if (action === "pause") m.pause();
+    const replacement = action === "change" ? m.start(data, [1, 2], bufferSpan, 64, true) : null;
+    // 模拟取消后已经在途的字节仍然抵达。
+    await receive(5700, 3, true);
+    await Promise.all([loading, playing, replacement]);
+    assert.equal(starts.length, action === "change" ? 2 : 0);
+    if (replacement) assert.deepEqual([...m.job.channels.keys()], [1, 2]);
+    assert.equal(calls.length, 1);
+    assert.deepEqual(errors, []);
+    m.reset();
+  }
+});
+
+test("在途字节可以补足起播余量，未收到数据时不能仅凭时间流逝起播", async () => {
+  let controller, now = 0;
+  const { mixer: m, window, data, starts, calls } = mockScore(() => {
+    const headers = mockStream([], "flac", 1).headers;
+    headers.set("X-Block-Weights", "100000,100000,100000");
+    return new Response(new ReadableStream({ start(c) { controller = c; } }), { headers });
+  }, 1);
+  window.performance.now = () => now;
+  const loading = m.prebuffer(data, bufferSpan, 0, 0, () => {});
+  const playing = m.start(data, [0], bufferSpan, 60, false);
+  await nextTick();
+  const packet = new Uint8Array(100006);
+  packet.set(mockPacket(0, 0));
+  new DataView(packet.buffer).setUint32(2, 100000);
+  for (let i = 0; i < 2; i++) {
+    now += 3650;
+    packet[1] = packet[7] = i;
+    controller.enqueue(packet.slice());
+    await nextTick();
+  }
+  now += 700;
+  await nextTick();
+  assert.equal(starts.length, 0);
+  packet[1] = packet[7] = 2;
+  controller.enqueue(packet.slice(0, 20000));
+  await nextTick();
+  assert.equal(starts.length, 1);
+  assert.equal(m.renderer.score.state, "loading");
+  controller.enqueue(packet.slice(20000));
+  controller.close();
+  await Promise.all([loading, playing]);
+  assert.equal(m.renderer.score.state, "ready");
+  assert.equal(calls.length, 1);
+  m.reset();
 });
 
 test("断流、错误轨号、超长或多余数据不报就绪，手动试听与重试可恢复", async () => {
