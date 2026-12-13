@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.6.0 - 2026-12-14
+
+- Follow the current score line in a collapsible timeline. Part names
+  switch the mix, and the timeline retains the context of the other parts.
+  It uses existing notes and adds level envelopes from decoded audio
+  when available, without requesting more audio.
+- Drag in either direction to loop a passage, fine-tune its boundaries
+  with the keyboard, and keep the selection when switching between the
+  recording, solo instruments, vocals and combinations.
+- Add the original interval to its review queue directly from the score.
+  Each review keeps a separate in-memory queue while the listening room
+  stays open. Adding a selection does not submit a model request.
+- Check loop boundaries and track continuity in offline playback tests
+  on desktop and narrow screens. Keep the timeline out of blind reviews.
+
 ## 0.5.3 - 2026-12-13
 
 - Adapt the start of multitrack playback to actual transfer speed and the

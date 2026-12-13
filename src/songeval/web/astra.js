@@ -151,7 +151,34 @@ window.createAstraWorkspace = ({
       queuedScore,
       epoch = 0;
     let records = ctx.astra.jobs;
-    let activeReview;
+    let activeReview, addSelection;
+    // 每轮单独保存本次听评室里的复听选择。只保留原曲的时间位置，不保存或发送混音。
+    const queues = new Map();
+    function queueFor(id) {
+      if (!queues.has(id)) queues.set(id, []);
+      return queues.get(id);
+    }
+    function enqueue(queue, span, notify = toast) {
+      const { artifact_id, start_s, end_s, section } = span;
+      if (!(end_s > start_s && end_s - start_s <= 60.00001)) {
+        notify("复听选段最长 60 秒，请缩短选段。", "error");
+        return false;
+      }
+      if (queue.some((other) =>
+        other.artifact_id === artifact_id &&
+        Math.abs(other.start_s - start_s) < 0.001 && Math.abs(other.end_s - end_s) < 0.001
+      )) {
+        notify("这一段已在复听区。");
+        return false;
+      }
+      if (queue.length >= 4) {
+        notify("最多选 4 段，请先移除一段。", "error");
+        return false;
+      }
+      queue.push({ artifact_id, start_s, end_s, section });
+      notify("原录音片段 " + "ABCD"[queue.length - 1] + " 已加入复听区。");
+      return true;
+    }
     const library = window.createPartLibrary(ctx.project.id, () => records, api);
     const trace = (clip) => media(clip.artifact_id).replace(/\/audio$/, "/note-trace");
     function prepare(span) {
@@ -165,6 +192,7 @@ window.createAstraWorkspace = ({
         library,
         readParts: (segment) => direct || library.read(segment, parent),
         openParts: !!direct,
+        regionOnly: !!direct,
         prepareOriginal: direct?.queuedScore ? () => {
           if (navigator.onLine !== false) prepare(span);
         } : null,
@@ -262,6 +290,7 @@ window.createAstraWorkspace = ({
           cursor: followPlayer ? player.currentTime : span.start_s,
           url: trace(span),
           launch,
+          add: addSelection,
           readSaved: saved ? () => library.read(span, parent, saved) : null,
           error: (text) => toast(text, "error"),
         });
@@ -288,6 +317,7 @@ window.createAstraWorkspace = ({
       queuedScore = null;
       stopIndex?.();
       activeReview = null;
+      addSelection = null;
       stopIndex = null;
       cancelRefresh?.();
       page.querySelector(".plan-jump")?.remove();
@@ -662,7 +692,7 @@ window.createAstraWorkspace = ({
       if (!ctx.astra.ready) contents.append(line(ctx.astra.message, "ear-note"));
     }
 
-    async function open(id) {
+    async function open(id, showQueue = false) {
       const ticket = reset();
       window.scrollTo({ top: 0, behavior: "auto" });
       contents.append(line("正在读取听评…", "ear-note"));
@@ -731,11 +761,21 @@ window.createAstraWorkspace = ({
             );
           } else if (job.result) {
             activeReview = job;
-            if (job.mode === "review") renderReview(job);
+            if (job.mode === "review") renderReview(job, showQueue);
             else if (job.mode === "parts") {
               const r = job.result,
                 clip = r.excerpts[0];
               const back = action("回到这次整组听评", () => open(r.review_id));
+              const picks = queueFor(r.review_id);
+              const review = action("", () => open(r.review_id, true));
+              const update = () => {
+                review.hidden = !picks.length;
+                review.textContent = "查看复听区 · " + picks.length + " 段";
+              };
+              update();
+              addSelection = (span, notify) => {
+                if (enqueue(picks, span, notify)) update();
+              };
               contents.append(
                 box(
                   "section ear-hero",
@@ -746,9 +786,9 @@ window.createAstraWorkspace = ({
                       line("乐器分谱  ·  " + range(clip), "eyeline"),
                       el("h2", { text: name(clip.artifact_id) })
                     ),
-                    back
+                    box("ear-actions", review, back)
                   ),
-                  phrase({ ...clip, section: "原声选段" }, null, false, {
+                  phrase({ ...clip, section: "原声选段" }, addSelection, false, {
                     ...r,
                     queuedScore,
                     stemsUrl: base + "/jobs/" + encodeURIComponent(job.id) + "/parts/",
@@ -804,7 +844,7 @@ window.createAstraWorkspace = ({
           if (ticket === epoch)
             contents.replaceChildren(
               errorBox(e.message),
-              action("重新读取", () => open(id))
+              action("重新读取", () => open(id, showQueue))
             );
         }
       };
@@ -859,7 +899,7 @@ window.createAstraWorkspace = ({
       );
     }
 
-    function renderReview(job) {
+    function renderReview(job, showQueue) {
       const { tracks, verdict: v } = job.result;
       const byLabel = new Map(Object.entries(tracks).map(([key, track]) => [track.label, key]));
       const title = (label) => candidate(byLabel.get(label))?.title || label;
@@ -903,7 +943,8 @@ window.createAstraWorkspace = ({
       const toSheet = action("Suno 作曲方案", () => jump("ear-production"), "primary");
       toSheet.classList.add("plan-jump");
       page.querySelector(".head-actions").prepend(toSheet);
-      const queue = [];
+      const queue = queueFor(job.id);
+      addSelection = add;
       const picked = box("ear-picks");
       const queueLink = action("查看复听区", () => jump("ear-compare"));
       queueLink.classList.add("ear-queue-link");
@@ -935,22 +976,9 @@ window.createAstraWorkspace = ({
         queueLink.hidden = !queue.length;
         queueLink.textContent = `复听区 · ${queue.length} 段`;
       }
-      function add(span) {
-        if (
-          queue.some(
-            (other) =>
-              other.artifact_id === span.artifact_id &&
-              other.start_s === span.start_s &&
-              other.end_s === span.end_s
-          )
-        ) {
-          toast("这一段已在复听区。");
-          return false;
-        }
-        if (queue.length === 4) return toast("最多选 4 段，请先移除一段。", "error");
-        queue.push(span);
+      function add(span, notify) {
+        if (!enqueue(queue, span, notify)) return false;
         refreshPicks();
-        toast("已加入片段 " + "ABCD"[queue.length - 1] + "，可在复听区查看。");
         return true;
       }
       function submit(mode) {
@@ -1492,6 +1520,7 @@ window.createAstraWorkspace = ({
       readings.id = "ear-readings";
       contents.append(readings, queueLink);
       refreshIndex();
+      if (showQueue && queue.length) jump("ear-compare");
     }
 
     function revisionForm(tracks, preferred, targetId) {

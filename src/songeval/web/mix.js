@@ -55,6 +55,16 @@ class ScoreBuffer {
     const fast = step * 1000 * 0.3;
     const margin = recovering ? 1000 : 320;
     while (this.state === "loading" && player.job === job && this.received) {
+      // 短循环需要的所有块已经到齐，无需等句尾。跨块首播仍沿用原有保护。
+      if (job.region) {
+        const a = Math.floor((job.region.start_s - job.start + 1e-6) / step);
+        const b = Math.ceil((job.region.end_s - job.start - 1e-6) / step);
+        if (job.indices.every((id) => {
+          if (this.tracks[id]) return true;
+          for (let k = a; k < b; k++) if (!this.chunks[id][k]) return false;
+          return true;
+        })) return;
+      }
       const groups = Math.floor(this.received / this.count);
       if (groups >= limit || order > groups) return;
       const now = window.performance.now();
@@ -485,7 +495,9 @@ window.PartRenderer = class PartRenderer {
     const { id, level, sources } = channel;
     const live = () => this.player.job === job && job.channels.get(id) === channel;
     try {
-      if (!live() || position >= job.end) return;
+      const begin = job.region?.start_s ?? job.start;
+      const end = job.region?.end_s ?? job.end;
+      if (!live() || position >= end) return;
       const chunk = this.chunk(job, position);
       const remote = !job.data.files && this.blockSize(job.data);
       let full = this.score?.tracks[id];
@@ -499,7 +511,7 @@ window.PartRenderer = class PartRenderer {
       full ||= this.score?.tracks[id];
       const buffer = full || piece;
       const lo = full ? job.start : chunk.lo;
-      const hi = full ? job.end : chunk.hi;
+      const hi = full ? end : Math.min(end, chunk.hi);
       const expected = job.at + elapsed;
       const when = Math.max(expected, this.context.currentTime);
       const duration = hi - position;
@@ -514,14 +526,17 @@ window.PartRenderer = class PartRenderer {
         };
         channel.scheduled = true;
         sources.add(source);
-        if (full && job.loop) {
+        // 整轨已就绪或选段落在同一块时，直接使用音频时钟循环。
+        if (job.loop && (full || (job.region && lo <= begin && chunk.hi >= end))) {
           source.loop = true;
-          source.loopEnd = Math.min(buffer.duration, job.end - job.start);
+          source.loopStart = begin - lo;
+          source.loopEnd = Math.min(buffer.duration, end - lo);
           source.start(when, Math.max(0, offset));
+          return;
         } else source.start(when, Math.max(0, offset), duration - (when - expected));
         if (full) return;
       }
-      const last = hi >= job.end - 1e-6;
+      const last = hi >= end - 1e-6;
       if (last && !job.loop) return;
       const next = elapsed + duration;
       const remaining = job.at + next - this.context.currentTime;
@@ -532,7 +547,7 @@ window.PartRenderer = class PartRenderer {
           if (!live()) return;
           // 后台标签恢复时跳过已经过去的块，避免成批补播。
           const due = Math.max(next, this.context.currentTime - job.at);
-          const cursor = due === next ? (last ? job.start : hi) : this.player.position(job, due);
+          const cursor = due === next ? (last ? begin : hi) : this.player.position(job, due);
           this.schedule(job, channel, cursor, due);
         },
         Math.max(0, (remaining - lead) * 1000)

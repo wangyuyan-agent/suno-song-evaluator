@@ -15,6 +15,7 @@ window.openSeparation = ({
   node,
   control,
   clock,
+  add,
   readSaved,
   voice,
   engine,
@@ -104,6 +105,8 @@ window.openSeparation = ({
       openParts: true,
       active: () => clip,
       inDialog: true,
+      regionOnly: true,
+      add: add ? (selection) => add(selection, (text) => { status.textContent = text; }) : null,
       initialVoice: voice,
       readParts: data ? () => data : null,
       play(_, from) {

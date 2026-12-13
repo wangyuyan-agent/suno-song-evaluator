@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "suno-song-evaluator"
-version = "0.5.3"
+version = "0.6.0"
 description = "Evidence-first comparison and release decision support for Suno song candidates"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -57,6 +57,10 @@ Documentation = "https://github.com/wangyuyan-agent/suno-song-evaluator#readme"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/songeval"]
+
+[tool.hatch.build.targets.sdist]
+# 本地发布快照中的 .env.example 也必须随整个运行目录排除。
+exclude = ["/runtime/**"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

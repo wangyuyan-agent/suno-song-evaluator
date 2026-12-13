@@ -161,6 +161,21 @@ score stops playback. For a server, see [ONNX in Compose](docs/deployment.md#opt
 An uncertain string part stays labeled by playing technique until the
 instrument can be identified.
 
+Open **声部时间轴** in a part score to see the whole excerpt while following
+one staff at a time. Each row shows the part's notes. Once all tracks are
+buffered, a faint envelope shows their recorded levels before fader changes.
+Gaps in the notes can still contain sound. The green marker follows the
+current line of the score.
+
+Click a name to change the mix. Click the timeline to play from a point,
+or drag across it to loop a shorter passage. Drag either handle to adjust it.
+With the keyboard, choose **循环 3 秒** and focus a handle. Arrow keys move
+it by 0.1 seconds, or by one second with Shift. **取消选段** resumes the
+normal playback range. In the listening room, **原曲选段加入复听** keeps
+the time range of the original recording in that review's queue. It stays
+in memory until you leave the room or reload. This action sends no audio
+and does not start a model request.
+
 For a local CLI preview, run `song-eval astra PROJECT --db runtime/song-eval.sqlite`.
 Append `--suno-plan` to include the composition step in that preview.
 See the [Chinese workflow guide](docs/astra.md) for consent, prompt scope,
@@ -291,7 +306,7 @@ in process arguments or environment variables.
 The image downloads FFmpeg/ffprobe and libsndfile during build, then reproduces
 Python dependencies from `uv.lock`. Authentication is deliberately a single
 administrator account—there is no registration, RBAC, password recovery, MFA,
-brute-force rate limiting, or multi-tenant isolation in v0.5.3. The `/data`
+brute-force rate limiting, or multi-tenant isolation in v0.6.0. The `/data`
 volume persists SQLite state, intake media, upload retries, generated reports,
 and blind-review media.
 

@@ -42,6 +42,7 @@ jobs:
           node --check src/songeval/web/notation.js
           node --check src/songeval/web/parts.js
           node --check src/songeval/web/mix.js
+          node --input-type=module --check < src/songeval/web/timeline.js
           node --check src/songeval/web/separation.js
           node --check src/songeval/web/stems.js
           node --check src/songeval/web/studio.js

@@ -676,6 +676,7 @@ def test_production_ui_assets_and_workspace_context_are_data_bound(
             )
         assert "/ui/astra.js" not in index.text
         assert "/ui/studio.js" not in index.text
+        assert "/ui/timeline." not in index.text
         for module in ("notation", "studio", "astra"):
             for suffix in ("js", "css"):
                 asset = f"/ui/{module}.{suffix}"
@@ -733,6 +734,12 @@ def test_production_ui_assets_and_workspace_context_are_data_bound(
         assert workspace.status_code == 200
         assert "《" not in workspace.text
         assert '"project_id":"project_test"' in workspace.text
+        for suffix in ("js", "css"):
+            link = re.search(
+                rf'content="(/ui/timeline\.{suffix}\?v=[a-f0-9]{{20}})"',
+                workspace.text,
+            )
+            assert link and client.get(link[1]).status_code == 200
 
         context = client.get("/projects/project_test/workspace-context")
         assert context.status_code == 200
@@ -1338,6 +1345,7 @@ def test_blind_session_survives_restart_and_accepts_review(
         assert "artifact_second" not in page.text
         assert re.search(r'src="/ui/app\.js\?v=[a-f0-9]{20}"', page.text)
         assert "/ui/astra.js" not in page.text and "/ui/notation.js" not in page.text
+        assert "/ui/timeline." not in page.text
         stored = second_app.state.database.require(
             StoredListeningBundle,
             session_id,

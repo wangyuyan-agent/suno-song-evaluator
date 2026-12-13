@@ -510,6 +510,69 @@ function mockScore(get, count = 3, frames = 136000) {
 }
 const packets = Array.from({ length: 9 }, (_, i) => mockPacket(i % 3, Math.floor(i / 3)));
 
+test("选段循环保留整句时基，跨过循环点增减声部仍对齐，不重新取流", async () => {
+  const { mixer: m, data, starts, ctx, calls, errors } = mockScore(() => mockStream(packets));
+  await m.prebuffer(data, bufferSpan, 0, 0, () => {});
+  const region = { start_s: 61.25, end_s: 63.5 };
+  await m.start(data, [0, 1], bufferSpan, 60, true, region);
+  const first = starts[0];
+  for (const item of starts) {
+    assert.equal(item.offset, 1.25);
+    assert.equal(item.loopStart, 1.25);
+    assert.equal(item.loopEnd, 3.5);
+    assert.ok(item.loop);
+  }
+  ctx.currentTime = first.when + 2.247;
+  assert.ok(m.switchVoices([1, 2], m.time));
+  assert.ok(first.stopped && !starts[1].stopped);
+  assert.equal(starts.length, 3);
+  assert.ok(Math.abs(starts[2].offset - 1.255) < 1e-6);
+  assert.equal(starts[2].loopStart, first.loopStart);
+  assert.equal(starts[2].loopEnd, first.loopEnd);
+  ctx.currentTime = first.when + 2.25 * 100 + 0.375;
+  assert.ok(Math.abs(m.time - 61.625) < 1e-6);
+  await m.start(data, [1, 2], bufferSpan, m.time, false);
+  assert.equal(starts.at(-1).length, 2.625);
+  assert.ok(!starts.at(-1).loop);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(errors, []);
+  m.reset();
+});
+
+test("按需读取时在块内循环，取消后沿用完整音频块", async () => {
+  const { mixer: m, ctx, starts, calls, data } = session(reply, 2);
+  const region = { start_s: 64.5, end_s: 65.75 };
+  await m.start(data, [0], span, 65.1, true, region);
+  assert.equal(calls[0][0], "/clips/0.wav?block=2");
+  const first = starts[0];
+  assert.equal(first.loopStart, 0.5);
+  assert.equal(first.loopEnd, 1.75);
+  assert.ok(Math.abs(first.offset - 1.1) < 1e-6);
+  ctx.currentTime = first.when + 1;
+  assert.ok(Math.abs(m.time - 64.85) < 1e-6);
+  await m.start(data, [0], span, 64.25, false);
+  assert.equal(starts.at(-1).offset, 0.25);
+  assert.equal(starts.at(-1).length, 1.75);
+  assert.equal(calls.length, 1);
+  m.reset();
+});
+
+test("跨块循环在选段尾部精确回到选段首部，不回到原句开头", async () => {
+  const { mixer: m, ctx, data, starts, calls, timers } = session(reply, 2);
+  await m.start(data, [0], span, 61.75, true, { start_s: 61.75, end_s: 62.5 });
+  const channel = m.job.channels.get(0);
+  for (let i = 0; i < 2; i++) {
+    timers.get(channel.timer).fn();
+    await nextTick();
+  }
+  assert.deepEqual(starts.map((s) => [s.offset, s.length]), [[1.75, 0.25], [0, 0.5], [1.75, 0.25]]);
+  assert.equal(starts[2].when, starts[0].when + 0.75);
+  assert.equal(calls.length, 2);
+  ctx.currentTime = starts[0].when + 0.875;
+  assert.equal(m.time, 61.875);
+  m.reset();
+});
+
 test("分谱在用户点击前整段准备完毕，顺序从游标和首选轨开始，循环、换轨与跳播不取网", async () => {
   const order = [4, 5, 3, 7, 8, 6, 1, 2, 0];
   const all = Uint8Array.from(order.flatMap((i) => [...packets[i]]));

@@ -103,7 +103,7 @@ async (anchor) => {
           const record = {
             id, when, origin: when - offset - block, end: when + (rest[0] ?? Infinity),
             delay: now() - trace.tick + (when - this.context.currentTime) * 1000,
-            loop: this.loop, ready: !!trace.ready,
+            loop: this.loop, a: this.loopStart, b: this.loopEnd, ready: !!trace.ready,
           };
           trace.starts.push(record);
           live.set(this, record);
@@ -217,6 +217,57 @@ async (anchor) => {
       check(after.active.length === n && after.active.every((s) => s.loop), "循环没有持续播放整轨");
       await score.locator(".phrase-staff .tone").first().click({ force: true });
       await verify(ids);
+      if (opts.get("timeline") === "1") {
+        const toggle = score.locator(".part-map-toggle");
+        if (await toggle.getAttribute("aria-expanded") !== "true") await toggle.click();
+        const map = score.locator(".stem-map");
+        await map.locator(".stem-legend").filter({ hasText: "波形" }).waitFor();
+        const labels = map.locator(".stem-name");
+        check((await labels.allTextContents()).join() === job.instruments.join(), "时间轴声部错位");
+        const field = map.locator(".stem-field");
+        await field.scrollIntoViewIfNeeded();
+        const rect = await field.boundingBox();
+        const y = rect.y + rect.height / 2;
+        const len = job.excerpt.end_s - job.excerpt.start_s;
+        // 反向框选，校验浏览器实际播放的整轨偏移，不能用 UI 显示值代替。
+        await page.mouse.move(rect.x + rect.width * 0.51, y);
+        await page.mouse.down();
+        await page.mouse.move(rect.x + rect.width * 0.28, y, { steps: 5 });
+        await page.mouse.up();
+        // 像素取整只影响拖动落点。后续调节 0.1 秒须等到新音源生效，窄屏一像素可能已超过 0.1 秒。
+        const offset = async (edge) =>
+          Number(await map.locator(".edge-" + edge).getAttribute("aria-valuenow")) - job.excerpt.start_s;
+        const a = await offset("a"), b = await offset("b");
+        check(Math.max(Math.abs(a - len * 0.28), Math.abs(b - len * 0.51)) < 1.1 * len / rect.width,
+          "时间轴位置与框选位置不符");
+        const assertLoop = async (wanted, from, to) => {
+          await page.waitForFunction(({ wanted, from, to, tolerance }) => {
+            const { active, extra } = window.sample();
+            return extra <= 1 && active.map((s) => s.id).sort().join() === wanted.join() &&
+              active.every((s) => s.loop && Math.abs(s.a - from) < tolerance &&
+                Math.abs(s.b - to) < tolerance);
+          }, { wanted, from, to, tolerance: 1 / 32000 }, { timeout: 3000 });
+          stats.checks++;
+        };
+        await assertLoop(ids, a, b);
+        await map.locator(".edge-a").press("ArrowRight");
+        await assertLoop(ids, a + 0.1, b);
+        if (n > 1) {
+          const retained = (await sample()).active.find((s) => s.id === 0).when;
+          await labels.nth(1).click();
+          await assertLoop(ids.filter((i) => i !== 1), a + 0.1, b);
+          await labels.nth(1).click();
+          await assertLoop(ids, a + 0.1, b);
+          check((await sample()).active.find((s) => s.id === 0).when === retained, "组合切换重启保留轨");
+        }
+        await map.locator(".stem-action").click();
+        await page.waitForFunction(() => {
+          const { active } = window.sample();
+          return active.length && active.every((s) => !s.loop);
+        });
+        await verify(ids);
+        stats.timeline = true;
+      }
       await score.locator(".play-score").click();
       await page.waitForFunction(() => window.sample().active.length === 0, null, { timeout: 2000 });
       const trace = await page.evaluate(() => window.trace);

@@ -130,8 +130,10 @@
       const delta = Math.max(0, context.currentTime - at);
       return this.position(this.job, delta);
     }
-    position({ from, loop, start, end }, delta) {
-      return loop ? start + ((from - start + delta) % (end - start)) : Math.min(end, from + delta);
+    position({ from, loop, start, end, region }, delta) {
+      if (!loop) return Math.min(end, from + delta);
+      const a = region?.start_s ?? start, b = region?.end_s ?? end;
+      return a + ((from - a + delta) % (b - a));
     }
     volume(index, value) {
       if (value === undefined) return this.gains.get(index) ?? 1;
@@ -171,13 +173,17 @@
         this.renderer.score = null;
       }
     }
-    async start(data, indices, span, from, loop) {
+    async start(data, indices, span, from, loop, region = null) {
       this.halt();
       if (owner && owner !== this) owner.interrupt();
       owner = this;
       const start = span.start_s,
         end = span.end_s;
-      const job = { data, indices, from, start, end, loop, at: null, channels: new Map() };
+      // 取流、解码和缓存始终相对原乐句，选段只限制播放时钟。
+      if (!loop || !(region?.start_s >= start && region.end_s <= end && region.end_s > region.start_s))
+        region = null;
+      if (region && (from < region.start_s || from >= region.end_s)) from = region.start_s;
+      const job = { data, indices, from, start, end, loop, region, at: null, channels: new Map() };
       this.job = job;
       this.progress(from);
       this.message("");
@@ -373,6 +379,27 @@ window.createPartLibrary = (projectId, records, api) => {
   return { list, exact, read };
 };
 
+// 多面板共享脚本和样式。等样式可用后再放入画布，避免弱网下每一轨先占 150px。
+let timelineReady;
+function loadTimeline(url) {
+  if (timelineReady) return timelineReady;
+  const style = document.createElement("link");
+  style.rel = "stylesheet";
+  style.href = document.querySelector('meta[name="part-timeline-style"]').content;
+  const styled = new Promise((resolve, reject) => {
+    style.onload = resolve;
+    style.onerror = reject;
+    document.head.append(style);
+  });
+  timelineReady = Promise.all([import(url), styled]).then(([module]) => module.createTimeline)
+    .catch((error) => {
+      style.remove();
+      timelineReady = null;
+      throw error;
+    });
+  return timelineReady;
+}
+
 // 选中声部时，谱面和试听使用同一组轨道。返回原曲后沿用乐句时间。
 window.createPartControls = ({
   host,
@@ -380,6 +407,13 @@ window.createPartControls = ({
   getSpan,
   getCursor,
   getLoop,
+  getRegion,
+  setRegion,
+  clearRegion,
+  placeTake,
+  locate,
+  seek,
+  toggle,
   progress,
   changed,
   node,
@@ -465,6 +499,7 @@ window.createPartControls = ({
       url: settings.url,
       voice,
       cursor: row ? clip.start_s : getCursor(),
+      add: settings.add,
       readSaved: row ? () => settings.library.read(clip, settings.parent, row) : null,
       error: (text) => message(text, true),
     });
@@ -474,7 +509,14 @@ window.createPartControls = ({
   regroup.setAttribute("aria-haspopup", "dialog");
   tools.append(source, reasons, regroup, save, settingsPanel);
   rail.append(tabs, buffering, tools, choices);
-  area.append(rail, feedback, notice);
+  const mapHost = node("div", "part-map-host");
+  const mapUrl = document.querySelector('meta[name="part-timeline"]')?.content;
+  let timeline, mapOpen, loadingMap, lineStart, lineEnd;
+  const mapButton = control("part-mode part-map-toggle", "声部时间轴", () => {
+    mapOpen = !mapOpen;
+    syncMap();
+  });
+  area.append(rail, feedback, notice, mapHost);
   let split = false,
     combine = false,
     mixer,
@@ -496,6 +538,7 @@ window.createPartControls = ({
     if (value === split) return;
     split = value;
     if (!value) {
+      clearRegion();
       reasons.open = false;
       settingsPanel.open = false;
       if (selected.size) return original(mixer?.running);
@@ -518,6 +561,9 @@ window.createPartControls = ({
     feedback.classList.toggle("error", error);
   }
   function resetAudio() {
+    clearRegion();
+    timeline?.dispose();
+    timeline = null;
     selected.clear();
     combine = false;
     levels.open = false;
@@ -549,8 +595,44 @@ window.createPartControls = ({
   const cursor = () => mixer?.time ?? getCursor();
   const prep = window.AudioPrep;
   const canStream = window.PartMixer.streaming;
+  // 仅在有实际声部时载入。时间轴读取同一份谱和已解码的音频，不单独取流。
+  function syncMap() {
+    const data = active();
+    mapButton.hidden = !mapUrl || !split || !data?.parts.length;
+    if (!mapButton.hidden && mapOpen == null)
+      mapOpen = data.parts.length <= 4 && host.clientWidth >= 760 && window.innerHeight >= 800;
+    mapHost.hidden = mapButton.hidden || !mapOpen;
+    mapButton.setAttribute("aria-expanded", String(!mapHost.hidden));
+    placeTake(mapHost.hidden ? null : timeline?.actions);
+    if (mapButton.hidden) return;
+    if (!timeline && !loadingMap) {
+      loadingMap = true;
+      loadTimeline(mapUrl).then((createTimeline) => {
+        loadingMap = false;
+        if (!host.isConnected || !split || !active()?.parts.length) return;
+        if (mapOpen) {
+          timeline = createTimeline({
+            host: mapHost, span: getSpan(), parts: active().parts, clock, node, control,
+            getRegion, setRegion, locate, cursor, seek, toggle, select: (i) => select(i, null),
+          });
+          syncMap();
+        }
+      }, () => {
+        loadingMap = false;
+        if (host.isConnected && !mapHost.hidden)
+          mapHost.textContent = "时间轴暂时不可用，仍可点谱面试听。";
+      });
+    }
+    if (mapHost.hidden || !timeline) return;
+    timeline.mark(selected);
+    timeline.region();
+    timeline.paint(cursor(), lineStart, lineEnd);
+    const score = mixer?.renderer?.score;
+    if (score?.state === "ready") timeline.envelope(score.tracks);
+  }
   function showBuffer(state, percent) {
     const count = active().parts.length;
+    if (state === "ready" && !mapHost.hidden) timeline?.envelope(mixer.renderer.score.tracks);
     if (settings.prepareOriginal && (state === "ready" || state === "error") &&
         state !== buffering.dataset.state) prep.soon(host, settings.prepareOriginal);
     buffering.hidden = !split;
@@ -620,7 +702,7 @@ window.createPartControls = ({
     // 原来由听评室底栏或总览控制的播放必须停止，不能只把原声隐藏。
     settings.audio.pause();
     if (settings.audio.hasAttribute("src")) settings.stopOriginal?.();
-    player().start(active(), Array.from(selected), span, t, loop);
+    player().start(active(), Array.from(selected), span, t, loop, getRegion());
   }
   function original(resume = true) {
     const t = cursor(),
@@ -630,7 +712,10 @@ window.createPartControls = ({
     levels.open = false;
     render();
     changed();
-    if (resume) settings.play(span, t >= span.end_s - 0.035 ? span.start_s : t);
+    if (resume) {
+      const range = getRegion() ?? span;
+      settings.play(span, t < range.start_s || t >= range.end_s - 0.035 ? range.start_s : t);
+    }
   }
   function focusAfter(key) {
     if (key) choices.querySelector('[data-key="' + key + '"]')?.focus({ preventScroll: true });
@@ -644,15 +729,15 @@ window.createPartControls = ({
     }
     mark();
   }
-  function select(i) {
+  function select(i, focus = String(i)) {
     if (combine) {
       const next = new Set(selected);
       if (next.has(i)) next.delete(i);
       else next.add(i);
-      listen([...next], String(i));
+      listen([...next], focus);
     } else if (selected.has(i) && mixer?.running) {
       mixer.pause();
-    } else listen([i], String(i));
+    } else listen([i], focus);
   }
   function listen(indices, focus, resume = true) {
     const before = split;
@@ -666,10 +751,12 @@ window.createPartControls = ({
       mixer?.pause();
       levels.open = false;
     } else {
-      if (t >= span.end_s - 0.035 || t < span.start_s) t = span.start_s;
+      const range = getRegion() ?? span;
+      if (t >= range.end_s || t < range.start_s || (!getLoop() && t >= span.end_s - 0.035))
+        t = range.start_s;
       const tracks = indices.map((i) => active().parts[i]);
       // 播放中换轨要保持同一时间点。只在首次独听或暂停后定位到乐器入口。
-      if (!mixer?.running && tracks.every((p) => p.entry_s != null || (p.fileIndex == null && p.notes.length))) {
+      if (!running && !getRegion() && tracks.every((p) => p.entry_s != null || (p.fileIndex == null && p.notes.length))) {
         const first = Math.min(...tracks.map((p) => p.entry_s ?? p.notes[0].start_s));
         const solo = !combine && tracks.length === 1;
         const passed =
@@ -677,7 +764,7 @@ window.createPartControls = ({
           (tracks[0].release_s != null
             ? tracks[0].release_s <= t
             : tracks[0].notes.every((n) => n.end_s <= t));
-        if (passed || (solo && first > t + 0.5) || (!running && t === span.start_s))
+        if (passed || (solo && first > t + 0.5) || t === span.start_s)
           t = Math.max(span.start_s, first - 0.18);
       }
       if (resume) {
@@ -730,6 +817,7 @@ window.createPartControls = ({
   }
   function mark() {
     downloadLink();
+    timeline?.mark(selected);
     choices.dataset.mode = combine ? "multi" : "solo";
     for (const b of choices.querySelectorAll("button[data-key]")) {
       const key = b.dataset.key;
@@ -838,7 +926,7 @@ window.createPartControls = ({
       button.title = "选中已列出的器乐声部，略去人声";
       choices.append(button);
     }
-    choices.append(node("span", "part-caption"), levels);
+    choices.append(node("span", "part-caption"), mapButton, levels);
     mark();
   }
   function render() {
@@ -852,6 +940,7 @@ window.createPartControls = ({
     choices.replaceChildren();
     if (count) instrumentList(data);
     ensureBuffer();
+    syncMap();
     source.textContent = data ? (local ? "本地分轨" : "混音听辨") : "";
     updateSource();
     source.hidden = !data;
@@ -1071,6 +1160,15 @@ window.createPartControls = ({
     area,
     refresh,
     displayed,
+    paint(t, from, to) {
+      lineStart = from;
+      lineEnd = to;
+      if (timeline && !mapHost.hidden) timeline.paint(t, from, to);
+    },
+    updateRegion() {
+      timeline?.region();
+      placeTake(mapHost.hidden ? null : timeline?.actions);
+    },
     select,
     legend,
     get selected() {

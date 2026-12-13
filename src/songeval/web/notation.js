@@ -695,7 +695,7 @@ window.Notation = (() => {
 
   class PhraseScore extends HTMLElement {
     connectedCallback() {
-      const { audio, span, url, play, active, follow, add } = this.settings;
+      const { audio, span, url, play, active, follow, add, regionOnly } = this.settings;
       let cursor = span.start_s,
         current = span,
         page = -1,
@@ -705,26 +705,31 @@ window.Notation = (() => {
         score,
         width,
         seconds,
-        looping = false;
+        looping = false,
+        region = null;
       const events = new AbortController();
       const heading = node("header", "phrase-head");
       const title = node("strong", "", span.section || "听这一句");
       const stamp = node("span", "phrase-stamp", clock(cursor));
       const finger = node("span", "phrase-pitches");
-      const playAt = (t) => (parts.selected ? parts.play(t, looping) : play(current, t));
+      const outside = (t) => region && (t < region.start_s || t >= region.end_s);
+      const playAt = (t) => {
+        if (outside(t)) setRepeat(false);
+        if (parts.selected) parts.play(t, looping);
+        else play(current, t);
+      };
       const toggle = control("play-score", "播放乐句", () => {
         if (playing()) {
           if (parts.selected) parts.pause();
           else audio.pause();
           return;
         }
-        if (cursor >= current.end_s - 0.035) cursor = current.start_s;
+        if (outside(cursor) || cursor >= current.end_s - 0.035)
+          cursor = region?.start_s ?? current.start_s;
         playAt(cursor);
       });
       const repeat = control("repeat-score", "循环", () => {
-        looping = !looping;
-        repeat.setAttribute("aria-pressed", String(looping));
-        repeat.textContent = looping ? "循环中" : "循环";
+        setRepeat(!looping);
         if (parts.selected && parts.running) playAt(parts.time ?? cursor);
         else if (!playing() && looping) playAt(current.start_s);
       });
@@ -742,16 +747,17 @@ window.Notation = (() => {
         "上下两行分别表示高、低音区的显著音高。符值示意相对长短，未分离声部或标定节拍。";
       const tools = node("div", "phrase-tools");
       const take = control("take-line", "本行加入复听", () => {
-        const start = current.start_s + page * seconds;
         if (page < 0 || !add) return;
+        const start = region?.start_s ?? current.start_s + page * seconds;
         add({
           ...current,
           start_s: start,
-          end_s: Math.min(current.end_s, start + seconds),
-          section: (current.section || "录音") + " · 随听谱第 " + (page + 1) + " 行",
+          end_s: region?.end_s ?? Math.min(current.end_s, start + seconds),
+          section: (current.section || "录音") + (region ? " · 自选片段" : " · 随听谱第 " + (page + 1) + " 行"),
         });
       });
       take.title = "只选取本行的原录音区间，之后可预览追问";
+      take.hidden = !!regionOnly;
       if (add) tools.append(take);
       const expand = control("expand-score", "全屏看谱", async () => {
         try {
@@ -783,6 +789,24 @@ window.Notation = (() => {
         getSpan: () => current,
         getCursor: () => cursor,
         getLoop: () => looping,
+        getRegion: () => region,
+        setRegion(next) {
+          const at = parts.time ?? cursor;
+          setRepeat(!!next, next);
+          if (next) locate(next.start_s);
+          else if (parts.running) playAt(at);
+        },
+        clearRegion() {
+          if (region) setRepeat(false);
+        },
+        placeTake(actions) {
+          if (!add) return;
+          const target = actions && region ? actions : tools;
+          if (take.parentNode !== target) target.prepend(take);
+        },
+        locate,
+        seek,
+        toggle: () => toggle.click(),
         progress: (t) => {
           cursor = clamp(t, current.start_s, current.end_s);
           legend.textContent = parts.legend();
@@ -807,6 +831,22 @@ window.Notation = (() => {
             active() &&
             audio.currentTime >= current.start_s - 0.06 &&
             audio.currentTime < current.end_s;
+      function setRepeat(on, selection = null) {
+        looping = on;
+        region = selection;
+        repeat.setAttribute("aria-pressed", String(on));
+        repeat.textContent = region ? "选段循环中" : on ? "循环中" : "循环";
+        repeat.title = region ? "结束 " + clock(region.start_s) + " – " + clock(region.end_s) + " 的循环" : "";
+        take.hidden = !!regionOnly && !region;
+        take.textContent = region ? "原曲选段加入复听" : "本行加入复听";
+        if (page >= 0) updateTake();
+        parts.updateRegion();
+      }
+      function updateTake() {
+        const start = region?.start_s ?? current.start_s + page * seconds;
+        const end = region?.end_s ?? Math.min(current.end_s, start + seconds);
+        take.title = "选取 " + clock(start) + " – " + clock(end) + " 的原录音区间";
+      }
       const highlight = (notes) => {
         keys.highlight(notes);
         const ordered = notes.filter((n) => !n.percussion).sort((a, b) => b.midi - a.midi);
@@ -825,6 +865,8 @@ window.Notation = (() => {
       };
       const paint = () => {
         score?.paint(cursor, highlight);
+        const from = current.start_s + page * seconds;
+        parts.paint(cursor, from, Math.min(from + seconds, current.end_s));
         const time = clock(cursor);
         if (stamp.textContent !== time || !slot.hasAttribute("aria-valuenow")) {
           stamp.textContent = time;
@@ -840,7 +882,7 @@ window.Notation = (() => {
         const count = Math.ceil((current.end_s - current.start_s) / seconds);
         const from = Math.floor(start / 24);
         const to = Math.floor((end - 0.000001) / 24);
-        take.title = "选取 " + clock(start) + " – " + clock(end) + " 的原录音区间";
+        updateTake();
         message.textContent = "";
         highlight([]);
         counter.textContent = page + 1 + " / " + count;
@@ -928,7 +970,13 @@ window.Notation = (() => {
       };
       function seek(t) {
         cursor = clamp(t, current.start_s, current.end_s - 0.01);
+        if (outside(cursor)) setRepeat(false);
         if (playing()) playAt(cursor);
+        update();
+      }
+      function locate(t) {
+        cursor = clamp(t, current.start_s, current.end_s - 0.01);
+        playAt(cursor);
         update();
       }
       slot.addEventListener("click", (e) => {
@@ -936,12 +984,7 @@ window.Notation = (() => {
         const label = e.target.closest(".part-name");
         if (label) return parts.select(Number(label.dataset.part));
         const note = e.target.closest(".tone");
-        cursor = clamp(
-          note ? Number(note.dataset.time) : score.at(e.clientX),
-          current.start_s,
-          current.end_s - 0.01
-        );
-        playAt(cursor);
+        locate(note ? Number(note.dataset.time) : score.at(e.clientX));
       });
       slot.addEventListener("keydown", (e) => {
         if (!score) return;
@@ -976,33 +1019,24 @@ window.Notation = (() => {
           cursor = current.start_s;
           page = -1;
           title.textContent = current.section || "整曲";
-          looping = false;
-          repeat.textContent = "循环";
-          repeat.setAttribute("aria-pressed", "false");
+          setRepeat(false);
         }
         if (
           looping &&
           source &&
           (source.start_s !== current.start_s || source.end_s !== current.end_s)
         ) {
-          looping = false;
-          repeat.textContent = "循环";
-          repeat.setAttribute("aria-pressed", "false");
+          setRepeat(false);
         }
         const t = audio.currentTime;
         if (source && t >= current.start_s - 0.05 && t <= current.end_s + 0.4)
           cursor = clamp(t, current.start_s, current.end_s);
-        if (looping && source && (audio.ended || (!audio.paused && t >= current.end_s))) {
+        if (looping && source && (audio.ended || (!audio.paused && t >= (region?.end_s ?? current.end_s)))) {
           if (audio.ended) audio.play().catch(() => {});
-
-          audio.currentTime = current.start_s;
-          cursor = current.start_s;
+          cursor = region?.start_s ?? current.start_s;
+          audio.currentTime = cursor;
         }
-        if (!source && looping) {
-          looping = false;
-          repeat.textContent = "循环";
-          repeat.setAttribute("aria-pressed", "false");
-        }
+        if (!source && looping) setRepeat(false);
         update();
         if (visible && source && !audio.paused) frame = requestAnimationFrame(sync);
       };
