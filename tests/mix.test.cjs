@@ -13,7 +13,7 @@ const reply = () => ({
 });
 
 // 独立的可控音频时钟。真实 PCM 读取和合成由 stems.test.cjs 另外验证。
-function session(get = reply) {
+function session(get = reply, block = 0) {
   const calls = [],
     starts = [],
     errors = [],
@@ -74,6 +74,7 @@ function session(get = reply) {
     decodeAudioData: async (x) => x,
   };
   const window = {
+    AudioPrep: { block, enabled: () => !!block },
     addEventListener: (name, fn) => (events[name] = fn),
     AudioContext: class {
       constructor() {
@@ -86,6 +87,7 @@ function session(get = reply) {
     AbortController,
     HTMLMediaElement: Media,
     document: {
+      createElement: () => ({ canPlayType: () => "probably" }),
       addEventListener: window.addEventListener,
       querySelectorAll: () => [media],
       querySelector: () => ({ content: "/ui/mix.js" }),
@@ -327,4 +329,139 @@ test("循环跨尾部时连续调度下一轮，暂停时一并撤回预排的�
   assert.equal(m.time, 60.5);
   m.pause();
   assert.ok(starts.every((node) => node.stopped));
+});
+
+// 远端测试使用和本地播放器相同的公共时钟，传输层返回两秒一块的无损片段。
+test("首块预读和点击共享请求，不提前启动 Web Audio。定位复用同一块", async () => {
+  let resolve;
+  const waiting = new Promise((ok) => (resolve = ok));
+  const { mixer: m, ctx, calls, data, starts } = session(() => waiting, 2);
+  await Promise.all([m.prime(data, 0, 2), m.prime(data, 0, 2)]);
+  assert.equal(ctx.state, "suspended");
+  assert.equal(m.renderer.context, null);
+  assert.equal(starts.length, 0);
+  const playing = m.start(data, [0], span, 64.25, false);
+  await nextTick();
+  assert.equal(m.loading, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], "/clips/0.wav?block=2");
+  resolve(reply());
+  await playing;
+  assert.equal(starts[0].offset, 0.25);
+  assert.equal(starts[0].length, 1.75);
+  m.pause();
+  await m.start(data, [0], span, 65.75, false);
+  assert.equal(starts[1].offset, 1.75);
+  assert.equal(calls.length, 1);
+  m.reset();
+  assert.ok(calls[0][1].aborted);
+});
+
+test("首块到达才预读下一块，重复指向复用请求，切走后不再追读", async () => {
+  for (const leave of [false, true]) {
+    let release;
+    const loading = new Promise((resolve) => (release = resolve));
+    const { mixer: m, calls, data } = session(() => loading, 2);
+    const pending = [m.prime(data, 0, 0, true), m.prime(data, 0, 0, true)];
+    await nextTick();
+    assert.equal(calls.length, 1);
+    if (leave) m.reset();
+    release(reply());
+    await Promise.all(pending);
+    assert.equal(calls.length, leave ? 1 : 2);
+    if (!leave) assert.equal(calls[1][0], "/clips/0.wav?block=1");
+    m.reset();
+  }
+});
+
+test("Web Audio 无法解码 FLAC 时对同一声部同一位置重试 WAV", async () => {
+  const formats = [];
+  const { mixer: m, ctx, calls, starts, data, errors } = session((url, options) => {
+    formats.push(options.headers.Accept);
+    return reply();
+  }, 2);
+  ctx.decodeAudioData = async (v) => {
+    if (formats.at(-1) === "audio/flac") throw Error("codec");
+    return v;
+  };
+  await m.prime(data, 1, 1);
+  await m.start(data, [1], span, 62.5, false);
+  assert.deepEqual(formats, ["audio/flac", "audio/wav"]);
+  assert.equal(calls[0][0], calls[1][0]);
+  assert.equal(starts[0].offset, 0.5);
+  assert.deepEqual(errors, []);
+  m.reset();
+});
+
+test("慢轨在同一边界暂停所有轨，全部到齐再按样本位置继续", async () => {
+  const release = [];
+  const { mixer: m, ctx, data, starts, timers } = session((path) =>
+    path.endsWith("block=1")
+      ? new Promise((resolve) => release.push(() => resolve(reply())))
+      : reply(), 2);
+  await m.start(data, [0, 1], span, 60.25, false);
+  const first = starts[0].when;
+  for (const channel of m.job.channels.values()) timers.get(channel.timer).fn();
+  await nextTick();
+  assert.equal(release.length, 2);
+  ctx.currentTime = first + 1.67;
+  for (const channel of m.job.channels.values()) timers.get(channel.guard).fn();
+  assert.equal(ctx.state, "suspended");
+  release[1]();
+  await nextTick();
+  assert.equal(ctx.state, "suspended");
+  release[0]();
+  await nextTick();
+  assert.equal(ctx.state, "running");
+  assert.equal(starts.length, 4);
+  assert.equal(starts[2].when, first + 1.75);
+  assert.equal(starts[3].when, first + 1.75);
+  assert.equal(starts[2].offset, 0);
+  m.reset();
+});
+
+test("缓冲期间系统计时器提前到期，仍按音频时钟的剩余时长检查", async () => {
+  const { mixer: m, ctx, data, timers } = session(reply, 2);
+  await m.start(data, [0, 1], span, 60, false);
+  const [slow, ahead] = m.job.channels.values();
+  const edge = m.job.at + 2;
+  m.renderer.guard(m.job, slow, edge);
+  m.renderer.guard(m.job, ahead, edge + 2);
+  const early = ahead.guard;
+  ctx.currentTime = edge - 0.08;
+  timers.get(slow.guard).fn();
+  assert.equal(ctx.state, "suspended");
+  timers.get(early).fn();
+  assert.notEqual(ahead.guard, early);
+  assert.ok(timers.get(ahead.guard).delay > 1900);
+  m.renderer.unguard(m.job, slow);
+  assert.equal(ctx.state, "running");
+  assert.equal(m.job.waiting.size, 0);
+  m.reset();
+});
+
+test("让原曲与第一声部优先，次要预读让路，直接播放恢复常规优先级", async () => {
+  const priorities = [];
+  const { mixer: m, data } = session((_url, options) => {
+    priorities.push(options.priority);
+    return reply();
+  }, 2);
+  await m.prime(data, 0, 0);
+  await m.prime(data, 0, 1);
+  await m.prime(data, 1, 0);
+  await m.start(data, [1], span, 64, false);
+  assert.deepEqual(priorities, ["auto", "low", "low", "auto"]);
+  m.reset();
+});
+
+test("取消尚未点击的分谱预取并忽略迟到结果，预读请求量受限", async () => {
+  const { mixer: m, calls, starts, data } = session(reply, 2);
+  for (let i = 0; i < 10; i++) await m.prime(data, i, 0);
+  assert.equal(calls.length, 6);
+  const pending = m.prime(data, 1, 1);
+  m.reset();
+  await pending;
+  assert.equal(m.renderer, null);
+  assert.ok(calls.every(([, signal]) => signal.aborted));
+  assert.equal(starts.length, 0);
 });

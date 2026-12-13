@@ -8,7 +8,15 @@
     if (!context || context.state === "closed") {
       const Protocol = window.AudioContext || window.webkitAudioContext;
       if (!Protocol) throw Error("当前浏览器不支持 Web Audio，请用支持的浏览器试听声部。");
-      context = new Protocol({ latencyHint: "interactive" });
+      // 远程音轨按 32 kHz 无损分块。用原采样率解码，避免每块独立重采样的接缝。
+      const options = { latencyHint: "interactive" };
+      if (window.AudioPrep?.block) options.sampleRate = 32000;
+      try {
+        context = new Protocol(options);
+      } catch (error) {
+        if (!options.sampleRate || error.name !== "NotSupportedError") throw error;
+        context = new Protocol({ latencyHint: "interactive" });
+      }
     }
     return context;
   }
@@ -23,7 +31,15 @@
   );
   window.addEventListener("pagehide", () => owner?.interrupt());
 
+  function loadRenderer() {
+    return window.PartRenderer || import(document.querySelector('meta[name="part-renderer"]').content);
+  }
+
   class PartMixer {
+    static preload() {
+      // 读取已存乐谱的同时取渲染代码。首次点播时仍有独立的错误处理。
+      if (window.AudioPrep?.enabled() && !window.PartRenderer) loadRenderer().catch(() => {});
+    }
     static prepare() {
       // 从已存乐句的乐器名直接进入时，用户手势早于读取乐谱的异步请求。
       const ctx = audioContext();
@@ -41,6 +57,7 @@
       this.message = message;
       this.release = release;
       this.gains = new Map();
+      this.revision = 0;
     }
     get running() {
       return !!this.job;
@@ -62,6 +79,20 @@
       if (value === undefined) return this.gains.get(index) ?? 1;
       this.gains.set(index, value);
       this.job?.channels.get(index)?.level.gain.setTargetAtTime(value, context.currentTime, 0.01);
+    }
+    async prime(data, id, block, next = false) {
+      const revision = this.revision;
+      try {
+        await loadRenderer();
+        if (revision !== this.revision || !window.AudioPrep.enabled()) return;
+        this.renderer ??= new window.PartRenderer(null, this);
+        const head = this.renderer.prime(data, id, block);
+        // 同一声部顺序取块，防止慢网下第二块抢占起播带宽。
+        if (next && head && await head && revision === this.revision && window.AudioPrep.enabled())
+          this.renderer.prime(data, id, block + 1);
+      } catch {
+        // 预取失败不阻塞试听。用户点击时按常规路径重试并显示具体错误。
+      }
     }
     async start(data, indices, span, from, loop) {
       this.halt();
@@ -90,13 +121,13 @@
         job.hint = setTimeout(() => {
           if (this.job === job && this.loading)
             this.message(
-              data.files ? "正在准备本地声部…" : "正在本机分离这句的全部声部，首次试听需要几秒…"
+              data.files ? "正在准备本地声部…" : "正在准备声部，首次分离需要几秒…"
             );
         }, 160);
         // 先在用户手势里解锁 Web Audio。渲染器下载期间仍能取消或换轨。
-        const url = document.querySelector('meta[name="part-renderer"]').content;
-        await Promise.all([ready, window.PartRenderer || import(url)]);
+        await Promise.all([ready, loadRenderer()]);
         if (this.job !== job) return;
+        if (this.renderer && !this.renderer.context) this.renderer.context = ctx;
         if (!this.renderer || this.renderer.context !== ctx) {
           this.renderer?.reset();
           this.renderer = new window.PartRenderer(ctx, this);
@@ -172,6 +203,7 @@
       this.release();
     }
     reset() {
+      this.revision++;
       this.halt();
       if (owner === this) owner = null;
       this.renderer?.reset();
@@ -594,6 +626,26 @@ window.createPartControls = ({
     all.forEach((part, index) => {
       const item = option(String(index), part.name, () => select(index));
       item.dataset.index = index;
+      const prep = window.AudioPrep;
+      if (prep?.block && data.stemsUrl && split) {
+        const warm = (next = false) => {
+          if (active() !== data || !split) return;
+          const { start_s, end_s } = getSpan();
+          const entry = part.entry_s ?? part.notes?.[0]?.start_s ?? start_s;
+          let t = cursor();
+          if (t >= end_s - 0.035 || t < start_s) t = start_s;
+          if (!combine && entry > t + 0.5) t = Math.max(start_s, entry - 0.18);
+          const block = Math.floor((t - start_s + 1e-6) / prep.block);
+          const more = next && start_s + (block + 1) * prep.block < end_s - 1e-6;
+          player().prime(data, index, block, more);
+        };
+        // 先给原曲定位和第一声部留出带宽。首选声部和指向的乐器多备一块。
+        prep.intent(item, () => warm(true));
+        if (index < 3 && !selected.size && settings.initialVoice == null)
+          prep.soon(item, () => {
+            if (!selected.size && settings.audio.paused) warm(index === 0);
+          }, 110 + index * 580);
+      }
       item.dataset.voice = index % 6;
       const category =
         !local &&

@@ -1,7 +1,7 @@
 # 叠加在单独的 tailnet 配置或标准 Compose 服务上。权重只读挂载，不进入镜像。
 services:
   app:
-    image: suno-song-evaluator:0.5.0-onnx
+    image: suno-song-evaluator:0.5.1-onnx
     build:
       args:
         WITH_SEPARATION: "1"

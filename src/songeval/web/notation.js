@@ -625,6 +625,7 @@ window.Notation = (() => {
     );
     caption.append(toggle, name, link);
     block.append(staff, caption, player);
+    window.AudioPrep?.intent(block, () => window.AudioPrep.prime(player));
     return block;
   }
 

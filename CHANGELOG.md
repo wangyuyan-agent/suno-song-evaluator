@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.1 - 2026-12-13
+
+- Reduced the wait before playback over a private network. The player prepares
+  the current cue and nearby recordings, and skips speculative audio requests
+  in background tabs, in data saver mode and on reported 2G connections.
+- Added lossless FLAC playback for calibrated blind samples and synchronized
+  two-second instrument blocks, with a WAV fallback. Original downloads are
+  unchanged. Voices share one playback clock when the network stalls.
+- Added optional startup warming for recent saved scores and documented the
+  [remote playback settings](docs/deployment.md#remote-playback).
+- Added repeatable checks for click-to-play latency, bytes transferred,
+  prebuffer limits and synchronization when changing the active instruments.
+
 ## 0.5.0 - 2026-12-13
 
 - Added a score and waveform player to the project overview with relative

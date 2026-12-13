@@ -731,6 +731,24 @@ a {
   color: var(--accent);
   border: 1px solid var(--mint-edge);
 }
+.record-play[aria-busy="true"] { position: relative; }
+.record-play[aria-busy="true"]::after {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  border: 2px solid transparent;
+  border-top-color: currentColor;
+  animation: buffer-spin 0.8s linear 180ms infinite;
+  opacity: 0;
+}
+@keyframes buffer-spin {
+  from { opacity: 1; transform: rotate(0); }
+  to { opacity: 1; transform: rotate(360deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .record-play[aria-busy="true"]::after { animation: none; opacity: 1; }
+}
 .record-play svg { width: 14px; height: 14px; fill: currentColor; }
 .record-play.is-playing svg { fill: none; stroke-width: 3; }
 .selected .record-play, .record-play.is-playing, .record-play:hover, .audio-card-body .record-play {

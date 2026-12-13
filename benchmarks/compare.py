@@ -31,7 +31,55 @@ def _results(data: dict) -> dict:
     return groups
 
 
-def compare(before: dict, after: dict) -> list[str]:
+def compare_playback(before: list[dict], after: list[dict]) -> list[str]:
+    """对相同网络和预读时间下的多轮真实点击取中位数，拒绝漏测或空报告。"""
+    reports = before + after
+    if len(before) < 3 or len(before) != len(after):
+        raise ValueError("播放对比至少需要三轮，且前后轮数相同")
+    if len({(r["settle"], r.get("wan", False)) for r in reports}) != 1:
+        raise ValueError("预读时间或网络配置不同")
+    groups = [{r["name"]: r for r in sample["results"]} for sample in reports]
+    if not groups[0] or any(
+        g.keys() != groups[0].keys() or len(g) != len(r["results"])
+        for r, g in zip(reports, groups, strict=True)
+    ):
+        raise ValueError("播放场景不完整或重复")
+    errors: list[str] = []
+    for name, base in groups[0].items():
+        rows = [g[name] for g in groups]
+        if not base["ms"] or any(
+            row["ms"].keys() != base["ms"].keys()
+            or not all(
+                isinstance(ms, (int, float)) and 0 < ms <= 60000
+                for ms in row["ms"].values()
+            )
+            or not 0 <= row["preBytes"] <= row["bytes"]
+            or row["bytes"] <= 0
+            or row["requests"] <= 0
+            for row in rows
+        ):
+            raise ValueError(f"{name} 缺少点击或传输数据")
+        old, new = rows[: len(before)], rows[len(before) :]
+        for action in base["ms"]:
+            a = median(r["ms"][action] for r in old)
+            b = median(r["ms"][action] for r in new)
+            print(f"{name}.{action} {a:,.1f} → {b:,.1f} ms")
+            if b > max(a * 1.35, a + 45):
+                errors.append(f"{name}.{action} 起播变慢")
+        if max(r["preBytes"] for r in new) > 1536 * 1024:
+            errors.append(f"{name} 预读超过 1.5 MiB")
+        a = median(r["bytes"] for r in old)
+        b = median(r["bytes"] for r in new)
+        if b > max(a * 1.4, a + 256 * 1024):
+            errors.append(f"{name} 播放传输量回退")
+    return errors
+
+
+def compare(before: dict | list[dict], after: dict | list[dict]) -> list[str]:
+    if isinstance(before, list) or isinstance(after, list):
+        if not isinstance(before, list) or not isinstance(after, list):
+            raise ValueError("请同时提供两组播放数据")
+        return compare_playback(before, after)
     errors = []
     if "turns" in before:
         for field in ("turns", "notes", "output_digest"):

@@ -32,7 +32,7 @@ from fastapi.responses import (
 )
 from pydantic import BaseModel, Field, field_validator
 
-from . import __version__, astra_jobs, note_trace, overture, part_audio
+from . import __version__, astra_jobs, note_trace, overture, part_audio, playback
 from .analyzer import ProjectAnalyzer
 from .astra import AstraError
 from .audio import audio_identity
@@ -295,17 +295,23 @@ def _render_ui_shell(
     session_id: str | None = None,
     initial_view: Literal["overview", "named", "plan"] | None = None,
     workspace: dict | None = None,
+    listening: dict | None = None,
 ) -> Response:
     bootstrap = {
         "page": page,
         "project_id": project_id,
         "session_id": session_id,
         "initial_view": initial_view,
+        "playback_block_s": playback.BLOCK_SECONDS
+        if request.app.state.remote_playback
+        else 0,
     }
     if page == "projects":
         bootstrap["overture"] = overture.SCORE
     elif page == "workspace" and workspace is not None:
         bootstrap["workspace"] = workspace
+    elif page == "blind" and listening is not None:
+        bootstrap["listening"] = listening
     # 项目名和歌词可能含有 HTML 注释、标签或模板占位符。
     serialized = json.dumps(
         bootstrap,
@@ -600,7 +606,8 @@ def create_app(
         studio.recover()
         intake_worker.start()
         try:
-            yield
+            with playback.warm_parts(database, saved_track):
+                yield
         finally:
             studio.stop()
             intake_worker.stop()
@@ -610,6 +617,10 @@ def create_app(
         title="Suno Song Evaluator",
         version=__version__,
         lifespan=lifespan,
+    )
+    # 远程入口默认启用。回环访问沿用原来的按需加载，亦可在受控的慢网测试里开启。
+    app.state.remote_playback = (
+        os.getenv("SONG_EVAL_PREBUFFER", "1" if tailscale_origin else "0") == "1"
     )
     app.include_router(astra_jobs.router(studio))
 
@@ -1302,32 +1313,8 @@ def create_app(
 
     @app.api_route("/ui/overture.wav", methods=["GET", "HEAD"])
     def overture_audio(request: Request) -> Response:
-        audio = overture.render()
-        size = len(audio)
-        headers = {"Accept-Ranges": "bytes", "Cache-Control": "private, no-cache"}
-        status = 200
-        # Safari 会先以 bytes=0-1 探测媒体。只响应单段请求，其他范围回退完整音频。
-        match = re.fullmatch(
-            r"bytes=(\d{0,16})-(\d{0,16})", request.headers.get("range", "")
-        )
-        if match and any(match.groups()) and request.method == "GET":
-            a, b = match.groups()
-            start = int(a) if a else max(0, size - int(b))
-            end = min(int(b), size - 1) if a and b else size - 1
-            if start > end:
-                return Response(
-                    status_code=416,
-                    headers={**headers, "Content-Range": f"bytes */{size}"},
-                )
-            headers["Content-Range"] = f"bytes {start}-{end}/{size}"
-            status = 206
-            audio = audio[start : end + 1]
-        headers["Content-Length"] = str(len(audio))
-        return Response(
-            audio if request.method == "GET" else b"",
-            status_code=status,
-            media_type="audio/wav",
-            headers=headers,
+        return playback.media_bytes(
+            request, overture.render(), "audio/wav", "private, no-cache"
         )
 
     @app.get("/ui/{asset_name}")
@@ -2026,7 +2013,7 @@ def create_app(
 
     @app.get("/projects/{project_id}/artifacts/{artifact_id}/audio")
     def artifact_audio(project_id: str, artifact_id: str) -> FileResponse:
-        return FileResponse(artifact_path(project_id, artifact_id))
+        return playback.AuditionFile(artifact_path(project_id, artifact_id))
 
     @app.post("/projects/{project_id}/artifacts/{artifact_id}/local-parts")
     def local_parts(
@@ -2063,7 +2050,12 @@ def create_app(
         "/projects/{project_id}/artifacts/{artifact_id}/local-parts/{token}/{index}.wav"
     )
     def local_part(
-        project_id: str, artifact_id: str, token: str, index: int
+        project_id: str,
+        artifact_id: str,
+        token: str,
+        index: int,
+        request: Request,
+        block: Annotated[int | None, Query(ge=0, lt=playback.MAX_BLOCKS)] = None,
     ) -> Response:
         artifact, path = artifact_source(project_id, artifact_id)
         try:
@@ -2078,14 +2070,9 @@ def create_app(
             track = None
         if track is None:
             raise HTTPException(404, "临时声部已释放，请关闭后重新分离。")
-        return Response(
-            track,
-            media_type="audio/wav",
-            headers={"Cache-Control": "private, no-store", "X-Separation": "demucs"},
-        )
+        return playback.voice_response(request, track, "demucs", block)
 
-    @app.get("/projects/{project_id}/astra/jobs/{job_id}/parts/{index}.wav")
-    def separated_audio(project_id: str, job_id: str, index: int) -> Response:
+    def saved_track(project_id: str, job_id: str, index: int) -> tuple[bytes, str]:
         job = studio.get(project_id, job_id)
         result = job.get("result") or {}
         if (
@@ -2099,7 +2086,7 @@ def create_app(
         # 只使用该项目已保存的选段。即使命中缓存，原音频也必须仍在受信目录内。
         path = artifact_path(project_id, result["excerpts"][0]["artifact_id"])
         try:
-            data, method = part_audio.part_clip(path, result, index)
+            return part_audio.part_clip(path, result, index)
         except part_audio.SourceChanged as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
         except (OSError, RuntimeError, ValueError, KeyError) as error:
@@ -2107,11 +2094,17 @@ def create_app(
                 status_code=422,
                 detail="暂时无法分离该段原声。请核对录音或导入独立 WAV。",
             ) from error
-        return Response(
-            data,
-            media_type="audio/wav",
-            headers={"Cache-Control": "private, no-store", "X-Separation": method},
-        )
+
+    @app.get("/projects/{project_id}/astra/jobs/{job_id}/parts/{index}.wav")
+    def separated_audio(
+        project_id: str,
+        job_id: str,
+        index: int,
+        request: Request,
+        block: Annotated[int | None, Query(ge=0, lt=playback.MAX_BLOCKS)] = None,
+    ) -> Response:
+        data, method = saved_track(project_id, job_id, index)
+        return playback.voice_response(request, data, method, block)
 
     def waveform_response(
         path: Path, start: float = 0, end: float | None = None
@@ -2297,9 +2290,18 @@ def create_app(
         return waveform_response(listening_path(session_id, sample_id))
 
     @app.get("/listening-media/{session_id}/{sample_id}")
-    def listening_media(session_id: str, sample_id: str) -> FileResponse:
+    def listening_media(session_id: str, sample_id: str, request: Request) -> Response:
         path = listening_path(session_id, sample_id)
-        return FileResponse(
+        if (
+            request.app.state.remote_playback
+            and request.query_params.get("codec") == "flac"
+        ):
+            encoded = playback.blind_flac(path)
+            if encoded:
+                return playback.media_bytes(
+                    request, encoded, "audio/flac", "no-store", limit=128 * 1024
+                )
+        return playback.AuditionFile(
             path,
             media_type="audio/wav",
             filename="sample.wav",
@@ -2363,6 +2365,10 @@ def create_app(
             page_title="匿名盲听复核",
             project_id=record.project_id,
             session_id=session_id,
+            # 与 API 一致，仅传匿名公开字段，省去渲染比较卡片前的第二次往返。
+            listening=listening_payload(record)
+            if request.app.state.remote_playback
+            else None,
         )
 
     @app.post("/projects/{project_id}/narratives")

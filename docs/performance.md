@@ -128,3 +128,37 @@ node --test tests/stems.test.cjs tests/mix.test.cjs
 - 比较器在场景、次数、结果摘要、网络条件不一致或开始播放前请求原声时失败。后端对首次和重访分别计算耗时与 CPU 预算。任意指标同时超过基准值的 125% 和基准值加 1 毫秒就会失败。新增媒体字节不允许增加。RSS 可容忍 15% 或 8 MiB 中较大的波动。
 - 页面耗时允许 30% 或 25 毫秒，传输量允许 5% 或 512 字节，浏览器任务耗时允许 35% 或 15 毫秒。长谱翻页允许 30% 或 5 毫秒，另查音符摘要和二度和弦间距。
 - CI 使用确定性测试检查媒体去重、同一文件并发计算、缓存失效、重采样边界、峰值精度、接口和比较器自身。真实录音与计时数据仅在本地复测。不同机器、编码、版本数量和浏览器会改变具体倍数。
+
+## 远程试听起播
+
+`benchmarks/playback.js` 使用当前项目已保存的原声、盲听片段、整组听评和分谱。它在独立浏览器上下文逐页测量，静音输出，不发起分析、投票或付费听评。用已有授权的项目地址打开 Chrome。测试前后保持浏览器、项目数据、分离引擎配置、线路和等待时间相同。若想覆盖全部场景，请使用有多个候选、尚可继续比较的盲听、已完成整组听评和已存分谱的项目。
+
+```bash
+mkdir -p runtime/bench
+playwright-cli -s=playback open "$PROJECT_URL" --browser=chrome
+for i in 1 2 3 4; do
+  playwright-cli -s=playback run-code --raw --filename=benchmarks/playback.js > "runtime/bench/before-$i.json"
+done
+playwright-cli -s=playback close
+```
+
+更新后用同样的流程生成 `after-1.json` 到 `after-4.json`，再合并并比较。
+
+```bash
+.venv/bin/python - <<'PY'
+import json
+from pathlib import Path
+folder = Path("runtime/bench")
+for phase in ("before", "after"):
+    runs = [json.loads((folder / f"{phase}-{n}.json").read_text()) for n in range(1, 5)]
+    (folder / f"playback-{phase}.json").write_text(json.dumps(runs))
+PY
+.venv/bin/python benchmarks/compare.py runtime/bench/playback-before.json runtime/bench/playback-after.json
+```
+
+- 默认在播放入口可见后停留 2.5 秒。给项目地址添加 `?settle=0` 可单独测量立即点击。两类结果分开比较。
+- 本机可用 `SONG_EVAL_PREBUFFER=1` 启动隔离测试服务，并在项目地址添加 `?wan=1`，将测试浏览器的网络设置为延迟 165 ms、下载 750000 B/s、上传 500000 B/s。远程 HTTPS 入口测实际网络。
+- 在开启预缓冲的项目上运行 `playwright-cli -s=playback run-code --raw --filename=benchmarks/prebuffer.js`，验证模拟省流量、2G 和后台时无音频预读，手动播放可用。有多组盲听样本时，还检查换组后是否能定位和播放新样本。测试浏览器独立静音，禁止跨域请求和写请求。
+- 原声和盲听从点击计到浏览器触发 `playing`。分轨从点击计到 Web Audio 混音器输出首个可测非零信号。外接声卡、蓝牙和扬声器的延迟不在测量内。比较前应另外记录服务端模型是否已预热。
+- `preBytes` 和 `bytes` 是点击前及整个短试听流程内浏览器收到的音频响应正文，包含已开始但随后中止的传输。不含波形、谱面和协议开销。相同录音可能被多次 Range 请求。
+- 比较器拒绝漏测、重复场景和不同网络参数。相同场景至少三轮，比较每个动作的中位数。起播同时慢于基线 35% 且多出 45 ms，或总传输同时超过基线 40% 且多出 256 KiB 都会报警。单页预读上限检查为 1.5 MiB。这个预算适用于上述工作负载，不限制播放整首录音。

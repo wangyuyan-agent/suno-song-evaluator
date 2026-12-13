@@ -88,3 +88,29 @@ def test_compare_sheet_requires_same_notes_without_overlapping_seconds():
     assert not compare(before, {**before, "separated": True})
     errors = compare(before, {**before, "notes": 53000, "ms": [25, 40, 40]})
     assert len(errors) == 3
+
+
+def test_audition_budget_rejects_missing_and_excessive_reads():
+    row = {
+        "name": "parts",
+        "ms": {"solo": 78, "original": 24},
+        "preBytes": 320000,
+        "bytes": 510000,
+        "requests": 5,
+    }
+    before = [{"settle": 2500, "results": [deepcopy(row)]} for _ in range(3)]
+    after = deepcopy(before)
+    after[0]["results"][0]["ms"]["solo"] = 900
+    assert not compare(before, after)
+    after[1]["results"][0]["ms"]["solo"] = 901
+    after[2]["results"][0].update(preBytes=2000000, bytes=2300000)
+    assert len(compare(before, after)) == 2
+    after[2]["wan"] = True
+    with pytest.raises(ValueError, match="网络配置"):
+        compare(before, after)
+    after[2]["wan"] = False
+    after[2]["results"][0]["ms"].pop("original")
+    with pytest.raises(ValueError, match="缺少点击"):
+        compare(before, after)
+    with pytest.raises(ValueError, match="至少需要三轮"):
+        compare(before[:2], before[:2])

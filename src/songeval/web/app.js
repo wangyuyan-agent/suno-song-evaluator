@@ -8,6 +8,50 @@
   const nav = document.getElementById("app-nav");
   const main = document.getElementById("app-main");
   const toastRegion = document.getElementById("toast-region");
+  // 复用真正的播放元素，让浏览器自己取得文件头和当前时间点附近的字节。
+  // 不创建第二个静音播放器，也不把私有录音写进 CacheStorage 或 IndexedDB。
+  const prep = window.AudioPrep = (() => {
+    const block = Number(bootstrap.playback_block_s) || 0;
+    function enabled() {
+      const net = navigator.connection;
+      return block > 0 && !document.hidden && !net?.saveData &&
+        !["slow-2g", "2g"].includes(net?.effectiveType);
+    }
+    function cue(audio, time) {
+      if (Math.abs(audio.currentTime - time) > 0.001 || audio.ended) audio.currentTime = time;
+    }
+    function prime(audio, url = audio.getAttribute("src"), time = 0) {
+      if (!enabled() || !audio.isConnected || !audio.paused || !url ||
+          audio.played.length || audio.error) return;
+      const target = new URL(url, location.href);
+      if (target.origin !== location.origin) return;
+      if (audio.getAttribute("src") !== url) audio.src = url;
+      if (audio.preload !== "metadata") audio.preload = "metadata";
+      if (time > 0) cue(audio, time);
+    }
+    function intent(target, prepare) {
+      if (!block) return target;
+      let timer;
+      const stop = () => clearTimeout(timer);
+      function run() {
+        stop();
+        if (enabled() && target.isConnected) prepare();
+      }
+      target.addEventListener("pointerenter", () => { stop(); timer = setTimeout(run, 90); });
+      target.addEventListener("pointerleave", stop);
+      target.addEventListener("focusin", run);
+      target.addEventListener("pointerdown", run, { passive: true });
+      return target;
+    }
+    function soon(target, prepare, delay = 90) {
+      if (!block) return;
+      setTimeout(() => {
+        if (enabled() && target.isConnected) prepare();
+      }, delay);
+    }
+    return { block, enabled, prime, intent, soon, cue };
+  })();
+
   const waveforms = new Map();
   const waveformRequests = new WeakMap();
   const deferredWaveforms = new WeakMap();
@@ -1781,6 +1825,7 @@
       toggle.setAttribute("aria-label", (playing ? "暂停 " : "播放 ") + candidate.title);
       toggle.title = playing ? "暂停" : "播放录音";
       toggle.classList.toggle("is-playing", playing);
+      toggle.setAttribute("aria-busy", String(playing && audio.readyState < 3));
       update();
     }
     toggle.addEventListener("click", () => {
@@ -1804,7 +1849,7 @@
       });
       onPlay?.();
     });
-    for (const event of ["play", "pause", "ended", "loadedmetadata", "error"]) {
+    for (const event of ["play", "playing", "waiting", "pause", "ended", "loadedmetadata", "error"]) {
       audio.addEventListener(event, state);
     }
     for (const event of ["timeupdate", "seeked", "seeking"]) audio.addEventListener(event, update);
@@ -1818,6 +1863,7 @@
     }) : null;
     const host = create("div", { className: "record-strip" }, [toggle, wave, clock, tail, audio]);
     audio.hidden = true;
+    prep.intent(host, () => prep.prime(audio));
     state();
     drawWaveformWhenVisible(canvas, candidate.audio_url, { color: "#537d6a", dense: true });
     return host;
@@ -1932,6 +1978,10 @@
     }
 
     rows[0].select();
+    // 先准备当前版本，再分散相邻两版的请求。长列表只在明确指向该行时补读。
+    rows.slice(0, 3).forEach(({ audio }, index) =>
+      prep.soon(audio, () => prep.prime(audio), 60 + index * 300)
+    );
     const root = create("section", { className: "audition", "aria-label": "候选试听" }, [
       create("div", { className: "audition-library" }, [
         heading, list,
@@ -2279,7 +2329,7 @@
       span,
       active: () => span,
       play: (_, start) => {
-        audio.currentTime = start;
+        prep.cue(audio, start);
         audio.play().catch((e) => {
           if (e.name !== "AbortError") toast("无法播放，请检查音频来源。", "error");
         });
@@ -2315,6 +2365,9 @@
         : "听完末尾 10 秒后，就可以记录结尾判断。",
     });
     audioWasAuditioned(audio, endingSelect, endingHelper);
+    prep.soon(audio, () => {
+      if (main.querySelector(".record-strip audio") === audio) prep.prime(audio);
+    });
     const requirements = create("div", { className: "requirements" });
     const requirementSelects = new Map();
     candidate.requirements.forEach((requirement, index) => {
@@ -2726,13 +2779,18 @@
       icon: "play",
       onClick: async () => {
         if (!audio.paused) return audio.pause();
-        audio.currentTime = start;
+        prep.cue(audio, start);
         try {
           await audio.play();
         } catch {
           toast("无法播放参考录音，请核对音频来源。", "error");
         }
       },
+    });
+    prep.intent(toggle, () => prep.prime(audio, url, start));
+    prep.soon(audio, () => {
+      if (main.querySelector(".reference-timeline audio") === audio)
+        prep.prime(audio, url, start);
     });
     window.Notation.limitPlayback(audio, () => end);
     audio.addEventListener("play", () => toggle.replaceChildren("暂停"));
@@ -3342,7 +3400,7 @@
       state.textContent = audio.error
         ? "音频不可用"
         : playing
-          ? "正在播放"
+          ? audio.readyState < 3 ? "缓冲中" : "正在播放"
           : audio.ended
             ? "已听完"
             : audio.currentTime > 0
@@ -3354,9 +3412,30 @@
       cancelAnimationFrame(frame);
       animate();
     }
+    let pendingUrl;
+    function prepare() {
+      if (!pendingUrl) return;
+      // 两种格式都来自同一份已校准样本，浏览器不支持 FLAC 时选择原 WAV。
+      audio.replaceChildren(
+        create("source", { type: "audio/flac", src: pendingUrl + "?codec=flac" }),
+        create("source", { type: "audio/wav", src: pendingUrl })
+      );
+      pendingUrl = null;
+      audio.load();
+    }
     function load(clip) {
       length = clip.clip_end_s - clip.clip_start_s;
-      audio.src = clip.media_url;
+      const eager = prep.enabled();
+      audio.preload = eager ? "metadata" : "none";
+      if (prep.block && audio.canPlayType("audio/flac")) {
+        pendingUrl = clip.media_url;
+        if (eager) prepare();
+        else if (audio.childElementCount) {
+          // 显式 load() 会覆盖 preload=none。换组只卸下上一段，点播或定位时才装入新样本。
+          audio.replaceChildren();
+          audio.load();
+        }
+      } else audio.src = clip.media_url;
       status();
       drawWaveform(canvas, clip.media_url, {
         color: "#528468",
@@ -3364,11 +3443,17 @@
         dense: true,
       });
     }
-    for (const event of ["play", "pause", "ended", "loadedmetadata", "seeked", "error"]) {
+    for (const event of ["play", "playing", "waiting", "pause", "ended", "loadedmetadata", "seeked", "error"]) {
       audio.addEventListener(event, status);
     }
     audio.addEventListener("timeupdate", update);
-    return { audio, card, load, toggle, startOver, seek, get length() { return length; } };
+    // 确认要听哪一侧后，允许浏览器继续缓冲这个短片段，减少首段用尽后的停顿。
+    prep.intent(card, () => {
+      prepare();
+      if (length > 0 && length <= 12 && audio.paused && audio.preload !== "auto")
+        audio.preload = "auto";
+    });
+    return { audio, card, load, prepare, toggle, startOver, seek, get length() { return length; } };
   }
 
   function blindGuide(summary, total) {
@@ -3437,7 +3522,7 @@
   async function bootBlind() {
     document.body.classList.add("blind-page");
     const sessionId = bootstrap.session_id;
-    const data = await api("/listening-sessions/" + encodeURIComponent(sessionId));
+    const data = bootstrap.listening || await api("/listening-sessions/" + encodeURIComponent(sessionId));
     const total = data.trials.length;
     const completed = data.review_status?.valid;
     const empty = !total || data.round_summary?.comparison_trials === 0;
@@ -3529,6 +3614,7 @@
       activate(side);
       if (pause) return;
       const token = playbackToken;
+      side.prepare();
       if (restart || side.audio.ended) side.audio.currentTime = 0;
       setSequence(both);
       try {
@@ -3548,6 +3634,7 @@
       side.seek.addEventListener("input", () => {
         if (active !== side) stop();
         activate(side);
+        side.prepare();
         side.audio.currentTime = Number(side.seek.value);
       });
       side.audio.addEventListener("play", () => other.audio.pause());
@@ -3836,6 +3923,7 @@
           break;
         case "arrowleft":
         case "arrowright":
+          active.prepare();
           active.audio.currentTime = Math.max(
             0,
             Math.min(

@@ -50,6 +50,8 @@ jobs:
           node --check benchmarks/score.js
           node --check benchmarks/voices.js
           node --check benchmarks/part_pages.js
+          node --check benchmarks/playback.js
+          node --check benchmarks/prebuffer.js
           node --check design/claude/support.js
       - name: Browser stem parsing and synchronized playback
         run: node --test tests/stems.test.cjs tests/mix.test.cjs

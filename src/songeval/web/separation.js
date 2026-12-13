@@ -108,7 +108,7 @@ window.openSeparation = ({
       readParts: data ? () => data : null,
       play(_, from) {
         if (!original.hasAttribute("src")) original.src = base + "/audio";
-        original.currentTime = from;
+        window.AudioPrep.cue(original, from);
         original.play().catch((error) => {
           if (error.name !== "AbortError" && audio === original)
             status.textContent = "暂时无法播放原录音。";
@@ -116,6 +116,9 @@ window.openSeparation = ({
       },
     });
     view.replaceChildren(audio, panel);
+    if (data) window.AudioPrep.soon(original, () => {
+      window.AudioPrep.prime(original, base + "/audio", clip.start_s);
+    }, 5);
     status.textContent = data?.groups
       ? data.parts.length === 1
         ? "这段只分离出一个可听声部，暂时无法组合。可换一段试听，或导入独立分轨。"

@@ -143,6 +143,7 @@ window.createAstraWorkspace = ({
       )
     );
     const player = el("audio", { controls: true, preload: "metadata" });
+    const prep = window.AudioPrep;
     const caption = bold("");
     const replay = action("重播片段", () => play(current));
     let current,
@@ -152,9 +153,12 @@ window.createAstraWorkspace = ({
     let activeReview;
     const library = window.createPartLibrary(ctx.project.id, () => records, api);
     const trace = (clip) => media(clip.artifact_id).replace(/\/audio$/, "/note-trace");
+    function prepare(span) {
+      if (!current && span) prep.prime(player, media(span.artifact_id), span.start_s);
+    }
     const phrase = (span, add, follow = false, direct = null) => {
       const parent = activeReview;
-      return window.Notation.listen({
+      const panel = window.Notation.listen({
         span,
         parent,
         library,
@@ -173,12 +177,20 @@ window.createAstraWorkspace = ({
               ),
         follow,
         audio: player,
-        stopOriginal: stop,
+        stopOriginal: () => {
+          // 从原曲切到声部不销毁刚刚缓冲好的原声，之后可以无缝切回。
+          if (!prep.block) return stop();
+          current = null;
+          player.pause();
+          dock.hidden = true;
+        },
         play,
         add,
         url: trace(span),
         active: () => (current?.artifact_id === span.artifact_id ? current : null),
       });
+      if (follow || direct) prep.soon(panel, () => prepare(span), direct ? 5 : 60);
+      return prep.intent(panel, () => prepare(span));
     };
     const sheetFor = (job, display = (s) => s, add, recheck) =>
       window.createSunoSheet({
@@ -220,7 +232,7 @@ window.createAstraWorkspace = ({
       caption.title = title + " · " + range(span);
       caption.replaceChildren(el("span", { text: title }), small(full ? "全曲" : range(span)));
       replay.textContent = full ? "重播全曲" : "重播片段";
-      player.currentTime = offset;
+      prep.cue(player, offset);
       dock.hidden = false;
       player.play().catch((e) => {
         if (e.name !== "AbortError") toast("无法播放，请检查原始音频。", "error");
@@ -228,7 +240,10 @@ window.createAstraWorkspace = ({
     }
     window.Notation.limitPlayback(player, () => current?.end_s);
     const playButton = (span, prefix = "") =>
-      button(prefix + range(span), { icon: "play", onClick: () => play(span) });
+      prep.intent(
+        button(prefix + range(span), { icon: "play", onClick: () => play(span) }),
+        () => prepare(span)
+      );
     // 逐版细听、复听队列和历史答复都能在原处打开，避免跳转时丢失选择。
     const scoreButton = (source, followPlayer = false) => {
       const launch = action("乐器分谱", () => {
@@ -643,6 +658,14 @@ window.createAstraWorkspace = ({
       const ticket = reset();
       window.scrollTo({ top: 0, behavior: "auto" });
       contents.append(line("正在读取听评…", "ear-note"));
+      const saved = records.find((row) => row.id === id);
+      if (saved?.mode === "parts" && saved.state === "succeeded") {
+        window.PartMixer.preload();
+        // 页面首次打开时播放器还未挂载。用已知的选段位置提前准备原曲。
+        if (saved.excerpt) prep.soon(player, () => {
+          if (ticket === epoch) prepare(saved.excerpt);
+        }, 5);
+      }
       let progress;
       const poll = async () => {
         if (ticket !== epoch) return;

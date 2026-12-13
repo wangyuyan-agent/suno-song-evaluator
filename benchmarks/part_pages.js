@@ -25,7 +25,7 @@ async (anchor) => {
     const req = route.request(),
       url = req.url();
     if (url.startsWith(here.origin + "/") && req.method() === "GET") {
-      if (/\/audio$|\.wav$/.test(url)) audio.push(url);
+      if (/\/audio$|\.wav$/.test(new URL(url).pathname)) audio.push(url);
       return route.continue();
     }
     if (
@@ -51,7 +51,11 @@ async (anchor) => {
       let meter;
       Response.prototype.arrayBuffer = async function () {
         const bytes = await arrayBuffer.call(this);
-        links.set(bytes, new URL(this.url).pathname);
+        const url = new URL(this.url);
+        links.set(bytes, {
+          id: url.pathname,
+          block: Number(url.searchParams.get("block") || 0) * (window.AudioPrep?.block || 0),
+        });
         return bytes;
       };
       BaseAudioContext.prototype.decodeAudioData = async function (bytes, ...args) {
@@ -60,7 +64,8 @@ async (anchor) => {
         return clip;
       };
       AudioBufferSourceNode.prototype.start = function (when, offset, ...more) {
-        live.set(this, { id: links.get(this.buffer) || "?", time: when - offset });
+        const { id, block } = links.get(this.buffer) || { id: "?", block: 0 };
+        live.set(this, { id, time: when - offset - block, when, until: when + more[0] });
         this.addEventListener("ended", () => live.delete(this));
         return start.call(this, when, offset, ...more);
       };
@@ -85,7 +90,9 @@ async (anchor) => {
       window.state = () => {
         const data = new Float32Array(meter?.fftSize || 0);
         meter?.getFloatTimeDomainData(data);
-        const entries = [...live.values()];
+        // 已排到未来的块尚未出声。只统计当前时钟正在输出的源。
+        const clock = meter?.context.currentTime ?? 0;
+        const entries = [...live.values()].filter((e) => e.when <= clock && e.until > clock);
         return {
           urls: entries.map((e) => e.id),
           aligned: entries.every((e) => Math.abs(e.time - entries[0].time) < 0.0001),
@@ -98,10 +105,16 @@ async (anchor) => {
     const visit = async (tag, path, selector) => {
       kind = tag;
       kinds.push(tag);
-      const requests = audio.length + issued.length;
+      const requests = audio.length, jobs = issued.length;
       await page.goto(path);
       await page.locator(selector).first().waitFor();
-      check(audio.length + issued.length === requests, "自动读取音频或推理");
+      const remote = await page.evaluate(() => window.AudioPrep?.block > 0);
+      check(issued.length === jobs, "页面自动请求新分离");
+      if (remote) {
+        const state = await page.evaluate(() => window.state());
+        check(!state.urls.length && !state.original, "预取时意外起播");
+        check(new Set(audio.slice(requests)).size <= 4, "首屏预读过多录音");
+      } else check(audio.length === requests, "本地页面自动读取音频");
       check(!(await page.evaluate(() => window.state().extra)), "页面超出视口");
     };
     const dialog = page.locator("dialog.separation");

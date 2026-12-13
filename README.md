@@ -72,13 +72,14 @@ uv sync --extra dev
 uv run ruff format --check src tests benchmarks
 uv run ruff check src tests benchmarks
 uv run pytest
-node --test tests/stems.test.cjs
+node --test tests/stems.test.cjs tests/mix.test.cjs
 uv run song-eval --help
 ```
 
 See the [local performance report](docs/performance.md) for measured first
 and repeat requests, browser traffic, media storage, and regression checks.
-The benchmarks work on a temporary database copy and keep recordings local.
+Analysis benchmarks use a temporary database copy. Playback benchmarks
+measure the selected local or remote project in an isolated browser context.
 
 Local analysis and manual review work without an API key. The optional
 text-only narrator reads a structured evidence packet. Native audio listening
@@ -127,6 +128,10 @@ In **项目总览**, choose a take to follow its score. Turn on **切换时跟�
 to move between versions by relative position. In **听听差异**, the two time
 ranges come from the measured differences and may cover different lyrics.
 Select a saved passage in **乐器分谱** to open it in the listening room.
+
+The standalone Tailnet service can [buffer audio ahead of playback](docs/deployment.md#remote-playback).
+It prepares short sections of the current recordings and parts. Opening a
+saved score may run separation on the server. This never starts a paid review.
 
 **总谱** follows the recording using approximate pitches calculated locally.
 In **乐器分谱**, load matching MIDI or independent WAV stems in your browser
@@ -282,7 +287,7 @@ in process arguments or environment variables.
 The image downloads FFmpeg/ffprobe and libsndfile during build, then reproduces
 Python dependencies from `uv.lock`. Authentication is deliberately a single
 administrator account—there is no registration, RBAC, password recovery, MFA,
-brute-force rate limiting, or multi-tenant isolation in v0.5.0. The `/data`
+brute-force rate limiting, or multi-tenant isolation in v0.5.1. The `/data`
 volume persists SQLite state, intake media, upload retries, generated reports,
 and blind-review media.
 

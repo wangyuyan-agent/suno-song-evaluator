@@ -2,7 +2,7 @@
 
 ## Supported version
 
-Security fixes target the latest supported release, currently 0.5.0.
+Security fixes target the latest supported release, currently 0.5.1.
 
 ## Reporting a vulnerability
 

@@ -1239,6 +1239,12 @@ def test_local_separation_is_scoped_opt_in_and_never_calls_astra(
     audio = client.get(url)
     assert audio.status_code == 200 and audio.content.startswith(b"RIFF")
     assert audio.headers["x-separation"] == "demucs"
+    sample = client.get(url + "?block=0", headers={"Accept": "audio/flac"})
+    assert sample.headers["x-separation"] == "demucs"
+    assert sample.headers["cache-control"] == "private, no-store"
+    assert sample.content.startswith(b"fLaC")
+    assert client.get(url.replace(a, b) + "?block=0").status_code == 404
+    assert client.get(url + "?block=-1").status_code == 422
     assert client.get(url.replace(a, b)).status_code == 404
     assert client.get(url.replace("0.wav", "4.wav")).status_code == 404
     assert client.get(url.replace("/suite/", "/wrong/")).status_code == 404
@@ -1331,6 +1337,17 @@ def test_parts_relisten_is_scoped_confirmed_and_reusable(
     assert track.headers["x-separation"] == "score"
     assert track.content.startswith(b"RIFF")
     assert client.get(wav).content == track.content
+    head = client.get(wav + "?block=0", headers={"Accept": "audio/flac"})
+    assert head.headers["x-separation"] == "score"
+    assert head.headers["content-type"] == "audio/flac"
+    assert head.content.startswith(b"fLaC")
+    assert client.get(wav + "?block=0").content.startswith(b"RIFF")
+    assert client.get(wav + "?block=14").status_code == 416
+    assert client.get(wav + "?block=15").status_code == 422
+    assert client.get(wav.replace("suite", "other") + "?block=0").status_code in (
+        404,
+        422,
+    )
     assert client.get(wav.replace("0.wav", "1.wav")).status_code == 404
     assert client.get(wav.replace("suite", "other")).status_code in (404, 422)
     assert client.get(wav.replace(task["id"], old["id"])).status_code == 404

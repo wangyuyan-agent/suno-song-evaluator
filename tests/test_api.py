@@ -1317,10 +1317,23 @@ def test_blind_session_survives_restart_and_accepts_review(
         assert summary["comparison_trials"] == 2 * summary["excerpt_pairs"]
         assert summary["calibration_trials"] == 2
         assert len(payload["trials"]) == summary["comparison_trials"] + 2
-        assert client.get(payload["trials"][0]["left"]["media_url"]).status_code == 200
+        clip = payload["trials"][0]["left"]["media_url"]
+        assert client.get(clip).content.startswith(b"RIFF")
+        second_app.state.remote_playback = True
+        compressed = client.get(clip + "?codec=flac")
+        assert compressed.content.startswith(b"fLaC")
+        assert compressed.headers["content-type"] == "audio/flac"
+        assert compressed.headers["cache-control"] == "no-store"
+        assert (
+            "etag" not in compressed.headers
+            and "last-modified" not in compressed.headers
+        )
+        assert client.get(clip).content.startswith(b"RIFF")
         page = client.get(payload["review_url"])
         assert page.status_code == 200
         assert "匿名盲听复核" in page.text
+        script = re.search(r'type="application/json">([^<]+)</script>', page.text)
+        assert script and json.loads(script[1])["listening"] == payload
         assert "artifact_test" not in page.text
         assert "artifact_second" not in page.text
         assert re.search(r'src="/ui/app\.js\?v=[a-f0-9]{20}"', page.text)
