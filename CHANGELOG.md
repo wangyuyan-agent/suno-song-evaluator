@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6.1 - 2026-12-15
+
+- Update the CA bundle and affected test and optional transcription
+  dependencies. Verify that the old emSign ECC Root CA - G3 is absent.
+- Refresh the API server, CLI, test client, formatter, and pinned uv build
+  tools. Group routine Python patch updates weekly, keeping security fixes
+  separate.
+- Add optional synchronized guitar and bass tablature with a fretboard,
+  upcoming notes and step controls. Suggestions use standard tuning and
+  preserve sustained notes. Turning the view on or off keeps the audio
+  and selected loop running.
+
 ## 0.6.0 - 2026-12-14
 
 - Follow the current score line in a collapsible timeline. Part names

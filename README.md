@@ -62,17 +62,17 @@ contract, fidelity ledger, and implementation boundary.
 
 ## Development
 
-Python dependencies are locked in `uv.lock` and installed by `uv`; the project
-does not maintain a parallel `requirements.txt`. `ffmpeg` and `ffprobe` are
+Use `uv` 0.13.15 to match the CI and container builds. The project locks
+Python dependencies in `uv.lock`. `ffmpeg` and `ffprobe` are
 also required when SoundFile cannot decode or inspect a compressed input such
 as M4A. On macOS, install them with `brew install ffmpeg`.
 
 ```bash
-uv sync --extra dev
+uv sync --locked --extra dev
 uv run ruff format --check src tests benchmarks
 uv run ruff check src tests benchmarks
 uv run pytest
-node --test tests/stems.test.cjs tests/mix.test.cjs
+node --test tests/*.test.cjs
 uv run song-eval --help
 ```
 
@@ -175,6 +175,17 @@ normal playback range. In the listening room, **原曲选段加入复听** keeps
 the time range of the original recording in that review's queue. It stays
 in memory until you leave the room or reload. This action sends no audio
 and does not start a model request.
+
+For a part explicitly labeled guitar or bass, choose **吉他跟奏** or
+**贝斯跟奏**. The numbered staff follows the same playhead. Click a fret
+number to hear it, or use **上一音** and **下一音** to step between attacks
+within the active loop. Solid markers indicate the current notes and rings
+preview the next ones. Selecting a different view does not change the mix.
+
+These are suggested positions derived from sounding pitches, assuming a
+standard six-string guitar or four-string bass with no capo. They do not
+identify the performer's fingering or techniques. Unmapped notes stay on
+the staff. A generic plucked part does not automatically get a guitar label.
 
 For a local CLI preview, run `song-eval astra PROJECT --db runtime/song-eval.sqlite`.
 Append `--suno-plan` to include the composition step in that preview.
@@ -306,7 +317,7 @@ in process arguments or environment variables.
 The image downloads FFmpeg/ffprobe and libsndfile during build, then reproduces
 Python dependencies from `uv.lock`. Authentication is deliberately a single
 administrator account—there is no registration, RBAC, password recovery, MFA,
-brute-force rate limiting, or multi-tenant isolation in v0.6.0. The `/data`
+brute-force rate limiting, or multi-tenant isolation in v0.6.1. The `/data`
 volume persists SQLite state, intake media, upload retries, generated reports,
 and blind-review media.
 

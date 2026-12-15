@@ -1,6 +1,22 @@
 from __future__ import annotations
 
+import ssl
 from pathlib import Path
+
+import certifi
+
+
+def test_bundled_root_store_excludes_compromised_emsign_chain():
+    # GHSA-6q48-6c7w-9gw2。直接检查打包内容，避免只核对版本字符串。
+    trust = ssl.create_default_context(cafile=certifi.where())
+    roots = {
+        value
+        for cert in trust.get_ca_certs()
+        for field in cert["subject"]
+        for key, value in field
+        if key == "commonName"
+    }
+    assert roots and "emSign ECC Root CA - G3" not in roots
 
 
 def test_no_aggregate_score_field_or_weighted_ranker():

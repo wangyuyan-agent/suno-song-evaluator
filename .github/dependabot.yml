@@ -3,6 +3,12 @@ updates:
   - package-ecosystem: uv
     directory: /
     versioning-strategy: lockfile-only
+    # 普通补丁每周集中复核。安全更新和更大跨度的升级单独处理。
+    groups:
+      weekly-python-patches:
+        applies-to: version-updates
+        patterns: ["*"]
+        update-types: ["patch"]
     schedule:
       interval: weekly
     open-pull-requests-limit: 5

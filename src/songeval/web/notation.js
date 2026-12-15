@@ -382,9 +382,9 @@ window.Notation = (() => {
     return { x: (t) => convert(t, seconds, xs), time: (x) => convert(x, xs, seconds) };
   }
 
-  function draw(parent, events, start, end, width, demo = false, tracks = null) {
+  function draw(parent, events, start, end, width, demo = false, tracks = null, frets = null) {
     const layout = tracks?.length ? partLayout(tracks) : null;
-    const paperHeight = layout?.height ?? height;
+    const paperHeight = (layout?.height ?? height) + (frets?.height ?? 0);
     const labelWidth = width < 550 ? 42 : 76;
     const left = layout ? labelWidth + 72 : demo ? 105 : 78,
       right = width - 23;
@@ -403,6 +403,7 @@ window.Notation = (() => {
               staff: row.i,
               bass: row.bass,
               instrument: row.label,
+              fingering: frets?.position(row.index, n),
               voice: row.index % 6,
               percussion: row.percussion,
             }))
@@ -478,6 +479,8 @@ window.Notation = (() => {
     const needle = svg("g", { class: "play-needle" }, root);
     stroke(needle, `M0 14 V${paperHeight - 14}`, 1.3);
     shape(needle, `M-5 9h10L0 16Z M-5 ${paperHeight - 10}h10L0 ${paperHeight - 17}Z`);
+    // 品号始终在游标上方，窄屏也能看清两位数。
+    if (frets) frets.tab({ root, svg, text, stroke, notes, width, left, top: layout.height });
     if (!demo) parent.style.aspectRatio = width + " / " + paperHeight;
     parent.replaceChildren(root);
     let previous = NaN,
@@ -511,6 +514,7 @@ window.Notation = (() => {
         for (const n of active) n.element.classList.add("sounding");
         selected = active;
         keys?.(active);
+        frets?.paint(t, active);
       },
     };
   }
@@ -819,8 +823,9 @@ window.Notation = (() => {
         node,
         control,
         clock,
+        pitchName,
       });
-      this.replaceChildren(heading, parts.area, slot, message, keys, hints);
+      this.replaceChildren(heading, parts.area, slot, message, keys, parts.fretHost, hints);
       slot.setAttribute("role", "slider");
       slot.setAttribute("aria-label", "按左右方向键移动到相邻音，按回车回听");
       slot.tabIndex = 0;
@@ -893,6 +898,7 @@ window.Notation = (() => {
         score = null;
         slot.replaceChildren();
         const tracks = parts.displayed();
+        keys.hidden = !!parts.frets;
         legend.textContent = parts.legend();
         legend.title = tracks.length
           ? "各声部按原录音秒数对齐，符值仅表示相对时长。"
@@ -903,7 +909,7 @@ window.Notation = (() => {
             ranges.some((r) => r.min < 36) ? 21 : 36,
             ranges.some((r) => r.max > 84) ? 108 : 84
           );
-          score = draw(slot, [], start, start + seconds, width, false, tracks);
+          score = draw(slot, [], start, start + seconds, width, false, tracks, parts.frets);
           if (!score.notes.length) message.textContent = "这行没有该声部的可辨音符";
           paint();
           return;
@@ -983,7 +989,7 @@ window.Notation = (() => {
         if (!score) return;
         const label = e.target.closest(".part-name");
         if (label) return parts.select(Number(label.dataset.part));
-        const note = e.target.closest(".tone");
+        const note = e.target.closest(".tone, .fret-note");
         locate(note ? Number(note.dataset.time) : score.at(e.clientX));
       });
       slot.addEventListener("keydown", (e) => {

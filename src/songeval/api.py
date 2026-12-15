@@ -109,6 +109,8 @@ WEB_ASSETS = {
     "mix.js": "text/javascript; charset=utf-8",
     "timeline.js": "text/javascript; charset=utf-8",
     "timeline.css": "text/css; charset=utf-8",
+    "frets.js": "text/javascript; charset=utf-8",
+    "frets.css": "text/css; charset=utf-8",
     "separation.js": "text/javascript; charset=utf-8",
     "separation.css": "text/css; charset=utf-8",
     "stems.js": "text/javascript; charset=utf-8",
@@ -326,7 +328,7 @@ def _render_ui_shell(
     omitted = set()
     if page != "workspace":
         omitted.update(("astra.css", "astra.js", "parts.js", "mix.js", "studio.js"))
-        omitted.update(("timeline.js", "timeline.css"))
+        omitted.update(("timeline.js", "timeline.css", "frets.js", "frets.css"))
     if page != "workspace" or not part_audio.local_enabled():
         omitted.update(("separation.js", "separation.css"))
     if page == "blind":

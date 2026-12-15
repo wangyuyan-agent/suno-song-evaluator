@@ -1,0 +1,140 @@
+/* 以实测音高为准。弦序与六线谱一致，细弦在上，空弦在左。 */
+.fret-guide[hidden], .fret-guide [hidden], phrase-score .phrase-keys[hidden] {
+  display: none;
+}
+.part-fret-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.part-fret-toggle::before {
+  content: "";
+  width: 17px;
+  height: 12px;
+  background:
+    radial-gradient(circle at 63% 59%, currentColor 2px, transparent 2.5px),
+    repeating-linear-gradient(0deg, currentColor 0 1px, transparent 1px 3px);
+}
+.part-fret-toggle[aria-pressed="true"] {
+  background: var(--mint);
+  color: var(--mint-ink);
+  box-shadow: inset 0 0 0 1px var(--mint-edge);
+}
+.fret-tab {
+  color: var(--ink-soft);
+  font: inherit;
+  font-family: var(--font, system-ui), sans-serif;
+}
+.fret-tab path { color: #8f9c90; }
+.fret-note { cursor: pointer; font-weight: 640; }
+.fret-note rect { fill: var(--surface); }
+.fret-note text { fill: var(--ink); }
+.fret-note:hover rect { fill: var(--mint); }
+.fret-note.playing rect { fill: var(--lit); }
+.fret-note.playing text { fill: white; }
+.fret-guide {
+  margin-top: 6px;
+  padding: 11px 17px 9px;
+  color: var(--ink);
+  border-radius: 10px;
+  background: linear-gradient(105deg, #f4f8f0, #fafbf6 76%, #eff6ed);
+  box-shadow: inset 0 0 0 1px var(--line);
+  container-type: inline-size;
+}
+.fret-head, .fret-legend {
+  display: flex;
+  gap: 7px 12px;
+  align-items: center;
+  flex-wrap: wrap;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.fret-title, .fret-choice {
+  font: 650 15px/1.4 var(--serif);
+  color: var(--ink);
+  overflow-wrap: anywhere;
+  max-width: 40%;
+}
+.fret-choice, .fret-step {
+  cursor: pointer;
+  padding: 4px 10px;
+  min-height: 30px;
+  border-radius: 7px;
+  color: var(--accent);
+  background: var(--surface);
+  border: 1px solid var(--accent-line);
+}
+.fret-playing { color: var(--lit); font-size: 14px; }
+.fret-playing, .fret-coming { overflow-wrap: anywhere; }
+.fret-coming { color: var(--ink-soft); margin-right: auto; }
+.fret-step { font-size: 12px; font-weight: 550; white-space: nowrap; }
+.fret-step:hover:not(:disabled) { background: var(--mint); }
+.fret-step:disabled { cursor: default; opacity: .48; }
+.fret-board {
+  display: grid;
+  align-items: center;
+  margin: 6px 0;
+  isolation: isolate;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-soft);
+  font-size: 11px;
+  text-align: center;
+}
+.fret-bar {
+  position: relative;
+  align-self: stretch;
+  border-right: 1px solid #a1b6a5;
+  background: #e3efdf50;
+}
+.fret-bar:nth-of-type(1) { border-left: 3px double #859886; }
+.fret-bar.inlay::before, .fret-bar.octave::after {
+  content: "";
+  position: absolute;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #74907460;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+}
+.fret-bar.octave::before { top: 25%; }
+.fret-bar.octave::after { top: 75%; }
+.fret-wire { background: #60786696; z-index: 1; }
+.fret-tuning { font-family: Georgia, serif; font-size: 12px; }
+.fret-dot {
+  display: grid;
+  place-items: center;
+  justify-self: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 100%;
+  background: var(--lit);
+  color: white;
+  font: 650 11px/1 system-ui, sans-serif;
+  z-index: 2;
+  box-shadow: 0 1px 4px #20312220;
+}
+.fret-dot.upcoming {
+  background: var(--surface);
+  color: var(--lit);
+  border: 1.5px solid currentColor;
+  box-shadow: none;
+}
+.fret-legend { justify-content: space-between; color: var(--ink-muted); font-size: 11px; }
+@container (max-width: 570px) {
+  .fret-head {
+    display: grid;
+    grid-template-columns: 1fr auto auto;
+    gap: 4px 5px;
+  }
+  .fret-title, .fret-choice { max-width: 100%; min-width: 0; font-size: 14px; }
+  .fret-step { grid-row: 1; padding: 3px 9px; min-height: 34px; }
+  .fret-step:first-of-type { grid-column: 2; }
+  .fret-step:last-of-type { grid-column: 3; }
+  .fret-playing, .fret-coming { grid-column: 1/-1; }
+  .fret-legend { gap: 2px; }
+}
+@media (max-width: 760px) {
+  .fret-guide { padding: 8px; }
+}

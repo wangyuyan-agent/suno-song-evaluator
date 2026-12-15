@@ -380,24 +380,25 @@ window.createPartLibrary = (projectId, records, api) => {
 };
 
 // 多面板共享脚本和样式。等样式可用后再放入画布，避免弱网下每一轨先占 150px。
-let timelineReady;
-function loadTimeline(url) {
-  if (timelineReady) return timelineReady;
+const partViews = new Map();
+function loadPartView(name, url) {
+  if (partViews.has(url)) return partViews.get(url);
   const style = document.createElement("link");
   style.rel = "stylesheet";
-  style.href = document.querySelector('meta[name="part-timeline-style"]').content;
+  style.href = document.querySelector('meta[name="part-' + name + '-style"]').content;
   const styled = new Promise((resolve, reject) => {
     style.onload = resolve;
     style.onerror = reject;
     document.head.append(style);
   });
-  timelineReady = Promise.all([import(url), styled]).then(([module]) => module.createTimeline)
+  const ready = Promise.all([import(url), styled]).then(([module]) => module)
     .catch((error) => {
       style.remove();
-      timelineReady = null;
+      partViews.delete(url);
       throw error;
     });
-  return timelineReady;
+  partViews.set(url, ready);
+  return ready;
 }
 
 // 选中声部时，谱面和试听使用同一组轨道。返回原曲后沿用乐句时间。
@@ -419,6 +420,7 @@ window.createPartControls = ({
   node,
   control,
   clock,
+  pitchName,
 }) => {
   const rail = node("div", "part-controls");
   const tabs = node("div", "part-tabs");
@@ -510,6 +512,17 @@ window.createPartControls = ({
   tools.append(source, reasons, regroup, save, settingsPanel);
   rail.append(tabs, buffering, tools, choices);
   const mapHost = node("div", "part-map-host");
+  const fretHost = node("section", "fret-guide");
+  fretHost.hidden = true;
+  fretHost.setAttribute("aria-label", "跟奏指板");
+  const fretUrl = document.querySelector('meta[name="part-frets"]')?.content;
+  let fretModule, fretGuide, fretPending, fretOpen = false;
+  const fretButton = control("part-mode part-fret-toggle", "指板跟奏", () => {
+    fretOpen = !fretOpen;
+    syncFrets();
+    changed();
+  });
+  fretButton.hidden = true;
   const mapUrl = document.querySelector('meta[name="part-timeline"]')?.content;
   let timeline, mapOpen, loadingMap, lineStart, lineEnd;
   const mapButton = control("part-mode part-map-toggle", "声部时间轴", () => {
@@ -561,6 +574,10 @@ window.createPartControls = ({
     feedback.classList.toggle("error", error);
   }
   function resetAudio() {
+    fretHost.replaceChildren();
+    fretHost.hidden = true;
+    fretGuide = null;
+    fretOpen = false;
     clearRegion();
     timeline?.dispose();
     timeline = null;
@@ -595,6 +612,29 @@ window.createPartControls = ({
   const cursor = () => mixer?.time ?? getCursor();
   const prep = window.AudioPrep;
   const canStream = window.PartMixer.streaming;
+  function syncFrets() {
+    const tracks = displayed();
+    const candidates = fretModule ? tracks.filter(fretModule.instrument) : [];
+    fretButton.hidden = !candidates.length;
+    fretButton.textContent = !candidates.length || candidates.length > 1 ? "指板跟奏"
+      : fretModule.instrument(candidates[0]).name + "跟奏";
+    fretButton.setAttribute("aria-pressed", String(fretOpen && !!candidates.length));
+    fretHost.hidden = !fretOpen || !candidates.length;
+    if (!fretModule && !fretPending && fretUrl && tracks.some((part) =>
+      /吉他|贝斯|贝司|guitar|bass|\bgtr\b/i.test([part.name, part.staffName, part.instrument].join(" "))
+    )) {
+      fretPending = true;
+      loadPartView("frets", fretUrl).then((module) => {
+        fretModule = module;
+        if (host.isConnected) syncFrets();
+      }, () => { fretPending = false; });
+    }
+    if (fretHost.hidden) return;
+    fretGuide ??= fretModule.createGuide({
+      host: fretHost, node, control, pitchName, changed, cursor, getRegion, locate,
+    });
+    fretGuide.bind(candidates);
+  }
   // 仅在有实际声部时载入。时间轴读取同一份谱和已解码的音频，不单独取流。
   function syncMap() {
     const data = active();
@@ -607,7 +647,7 @@ window.createPartControls = ({
     if (mapButton.hidden) return;
     if (!timeline && !loadingMap) {
       loadingMap = true;
-      loadTimeline(mapUrl).then((createTimeline) => {
+      loadPartView("timeline", mapUrl).then(({ createTimeline }) => {
         loadingMap = false;
         if (!host.isConnected || !split || !active()?.parts.length) return;
         if (mapOpen) {
@@ -818,6 +858,7 @@ window.createPartControls = ({
   function mark() {
     downloadLink();
     timeline?.mark(selected);
+    syncFrets();
     choices.dataset.mode = combine ? "multi" : "solo";
     for (const b of choices.querySelectorAll("button[data-key]")) {
       const key = b.dataset.key;
@@ -926,7 +967,7 @@ window.createPartControls = ({
       button.title = "选中已列出的器乐声部，略去人声";
       choices.append(button);
     }
-    choices.append(node("span", "part-caption"), mapButton, levels);
+    choices.append(node("span", "part-caption"), fretButton, mapButton, levels);
     mark();
   }
   function render() {
@@ -1158,6 +1199,10 @@ window.createPartControls = ({
   }
   return {
     area,
+    fretHost,
+    get frets() {
+      return fretHost.hidden ? null : fretGuide;
+    },
     refresh,
     displayed,
     paint(t, from, to) {

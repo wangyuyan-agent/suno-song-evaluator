@@ -18,13 +18,13 @@ For a private tailnet deployment, `compose.tailscale.yaml` instead publishes the
 app only on host loopback, disables Caddy by profile, and relies on Tailscale
 Serve for tailnet-only HTTPS. Application Basic Auth remains enabled.
 
-Version 0.6.0 also provides standalone `compose.tailnet.yaml` for trusted-device
+Version 0.6.1 also provides standalone `compose.tailnet.yaml` for trusted-device
 access without a Web password. It must not be combined with the base Compose
 file. See the passwordless procedure below; the default remote mode is unchanged.
 
 ## Account model
 
-Version 0.6.0 supports one trusted administrator account. It does not provide
+Version 0.6.1 supports one trusted administrator account. It does not provide
 registration, password recovery, per-project roles, multi-tenant isolation, or
 an audit log. Do not expose one deployment to mutually untrusted users. For
 teams, put an identity-aware proxy in front and keep the application Basic Auth
@@ -106,7 +106,7 @@ and preserves data in an explicit named volume:
 
 ```bash
 sudo ./deploy/prepare-linux.sh
-docker build --tag suno-song-evaluator:0.6.0 .
+docker build --tag suno-song-evaluator:0.6.1 .
 docker volume create song-eval-docker-run-data
 
 docker run --detach --name song-eval-docker-run \
@@ -118,7 +118,7 @@ docker run --detach --name song-eval-docker-run \
   --mount type=volume,source=song-eval-docker-run-data,target=/data \
   --mount type=bind,source="$(pwd)/audio",target=/library,readonly \
   --mount type=bind,source="$(pwd)/secrets/admin_password.txt",target=/run/secrets/song_eval_admin_password,readonly \
-  suno-song-evaluator:0.6.0 serve \
+  suno-song-evaluator:0.6.1 serve \
   --db /data/song-eval.sqlite \
   --host 0.0.0.0 --port 8765 --allow-remote \
   --allowed-host localhost \
@@ -346,7 +346,7 @@ docker run --rm -i --network none --read-only --cpus 2 \
   --tmpfs /tmp:rw,noexec,nosuid,size=48m \
   --mount "type=bind,source=$model,target=/models/song.onnx,readonly" \
   -e TMPDIR=/data -e OPENBLAS_NUM_THREADS=1 -e SONG_EVAL_DEMUCS_MODEL=/models/song.onnx \
-  --entrypoint /app/.venv/bin/python suno-song-evaluator:0.6.0-onnx \
+  --entrypoint /app/.venv/bin/python suno-song-evaluator:0.6.1-onnx \
   -I - --seconds 30 < benchmarks/verify_onnx_service.py
 ```
 

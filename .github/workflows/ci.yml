@@ -24,9 +24,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes ffmpeg libsndfile1
       - name: Install uv
-        uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.11.32"
+          version: "0.13.15"
           python-version: ${{ matrix.python-version }}
           enable-cache: true
       - name: Install dependencies
@@ -43,6 +43,7 @@ jobs:
           node --check src/songeval/web/parts.js
           node --check src/songeval/web/mix.js
           node --input-type=module --check < src/songeval/web/timeline.js
+          node --input-type=module --check < src/songeval/web/frets.js
           node --check src/songeval/web/separation.js
           node --check src/songeval/web/stems.js
           node --check src/songeval/web/studio.js
@@ -53,10 +54,11 @@ jobs:
           node --check benchmarks/part_pages.js
           node --check benchmarks/playback.js
           node --check benchmarks/multitrack.js
+          node --check benchmarks/frets.js
           node --check benchmarks/prebuffer.js
           node --check design/claude/support.js
       - name: Browser stem parsing and synchronized playback
-        run: node --test tests/stems.test.cjs tests/mix.test.cjs
+        run: node --test tests/*.test.cjs
       - name: Tests
         run: >-
           uv run pytest -q

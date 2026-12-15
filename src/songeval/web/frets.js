@@ -1,0 +1,257 @@
+// 按实音计算，第一弦在上。弦位是一种可行的读谱提示，录音本身没有手指信息。
+const guitar = { name: "吉他", open: [64, 59, 55, 50, 45, 40], frets: 22 };
+const bass = { name: "贝斯", open: [43, 38, 33, 28], frets: 20 };
+
+export function instrument(part) {
+  if (part.percussion || !part.notes?.length) return null;
+  const name = part.staffName || part.instrument || part.name || "";
+  if (/、|合成贝斯|贝斯主奏|换把声|synth.*bass|double bass|bassoon|bass drum|contrabass/i.test(name)) return null;
+  if (/贝斯|贝司|低音吉他|\bbass\b/i.test(name)) return bass;
+  return /吉他|guitar|\bgtr\b/i.test(name) ? guitar : null;
+}
+
+// 同时发声的音不能抢同一根弦。保留若干相近的候选，把后续延音也纳入选位；
+// 手指跨度只是保守的排谱规则。超出音域或无法兼顾的音留在五线谱上。
+export function arrange(part) {
+  const spec = instrument(part);
+  if (!spec) return null;
+  const notes = [...part.notes].sort((a, b) => a.start_s - b.start_s || b.midi - a.midi);
+  let paths = [{ held: Array(spec.open.length).fill(null), hand: 3, cost: 0, tail: null }];
+  for (const note of notes) {
+    const candidates = [];
+    for (const path of paths) {
+      let low = Infinity, high = 0;
+      const held = path.held.map((p) => {
+        if (!p || p.note.end_s <= note.start_s) return null;
+        if (p.fret) {
+          low = Math.min(low, p.fret);
+          high = Math.max(high, p.fret);
+        }
+        return p;
+      });
+      for (let s = 0; s < spec.open.length; s++) {
+        const fret = note.midi - spec.open[s];
+        if (held[s] || !Number.isInteger(fret) || fret < 0 || fret > spec.frets) continue;
+        const lo = fret ? Math.min(low, fret) : low;
+        const width = Math.max(0, Math.max(high, fret) - lo);
+        if (width > (lo >= 5 ? 5 : 4)) continue;
+        const pos = { note, string: s + 1, fret };
+        const next = held.slice();
+        next[s] = pos;
+        candidates.push({
+          held: next,
+          hand: fret || path.hand,
+          cost: path.cost + Math.abs((fret || path.hand) - path.hand) + fret * 0.24 + width,
+          tail: { pos, previous: path.tail },
+        });
+      }
+      // 错开一个音也可能让之后一整组和音可读。
+      candidates.push({ ...path, held, cost: path.cost + 100 });
+    }
+    candidates.sort((a, b) => a.cost - b.cost);
+    const seen = new Set();
+    paths = [];
+    for (const path of candidates) {
+      const key = path.hand + "/" + path.held.map((p) => p && p.fret + ":" + p.note.end_s).join(",");
+      if (seen.has(key)) continue;
+      seen.add(key);
+      paths.push(path);
+      if (paths.length === 10) break;
+    }
+  }
+  const positions = new Map(), events = [];
+  for (let tail = paths[0].tail; tail; tail = tail.previous)
+    positions.set(tail.pos.note, tail.pos);
+  for (const note of notes) {
+    if (!positions.has(note)) continue;
+    if (events.at(-1)?.time !== note.start_s) events.push({ time: note.start_s, positions: [] });
+    events.at(-1).positions.push(positions.get(note));
+  }
+  return { spec, events, positions, omitted: notes.length - positions.size };
+}
+
+function lowerBound(events, time) {
+  let lo = 0, hi = events.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (events[mid].time < time) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+const plans = new WeakMap();
+function planFor(track) {
+  let plan = plans.get(track.notes);
+  if (!plan || plan.spec !== instrument(track)) {
+    plan = arrange(track);
+    plans.set(track.notes, plan);
+  }
+  return plan;
+}
+
+export function createGuide({ host, node, control, pitchName, changed, cursor, getRegion, locate }) {
+  const head = node("div", "fret-head");
+  const title = node("strong", "fret-title");
+  const choice = node("select", "fret-choice");
+  choice.setAttribute("aria-label", "选择跟奏声部");
+  const caption = node("span", "fret-caption");
+  const now = node("strong", "fret-playing");
+  const next = node("span", "fret-coming");
+  const back = control("fret-step", "上一音", () => move(-1));
+  const forward = control("fret-step", "下一音", () => move(1));
+  const board = node("div", "fret-board");
+  board.setAttribute("aria-hidden", "true");
+  const legend = node("div", "fret-legend");
+  head.append(title, choice, now, next, back, forward);
+  legend.append(caption, node("span", "", "实心为当前音，空圈为下一音"));
+  host.append(head, board, legend);
+
+  let options = [], track, plan, tabMarks = [], startFret, count, previous;
+  const posName = (p) => pitchName(p.note.midi) + " · " + p.string + " 弦 " +
+    (p.fret ? p.fret + " 品" : "空弦");
+  function selectTrack(part) {
+    track = part;
+    plan = planFor(part);
+    host.dataset.voice = part.index % 6;
+    title.textContent = part.name;
+    choice.value = String(part.index);
+    caption.textContent = "标准调弦 · 建议弦位，0 为空弦" +
+      (plan.omitted ? " · " + plan.omitted + " 个音未映射，见五线谱" : "");
+    startFret = 1;
+  }
+  choice.addEventListener("change", () => {
+    selectTrack(options.find((t) => t.index === Number(choice.value)));
+    changed();
+  });
+
+  function destination(direction, t) {
+    const { events } = plan;
+    const region = getRegion();
+    const lo = region ? lowerBound(events, region.start_s) : 0;
+    const hi = region ? lowerBound(events, region.end_s) : events.length;
+    if (hi <= lo) return null;
+    const index = direction < 0
+      ? lowerBound(events, t - 0.00001) - 1
+      : lowerBound(events, t + 0.00001);
+    if (index >= lo && index < hi) return events[index];
+    return region ? events[direction < 0 ? hi - 1 : lo] : null;
+  }
+  function move(direction) {
+    const event = destination(direction, cursor());
+    if (event) locate(event.time);
+  }
+
+  // 在窄屏只移动品位窗口，空弦栏始终固定在左侧。
+  function drawBoard(positions, upcoming) {
+    const { open, frets } = plan.spec;
+    const targets = positions.filter((p) => p.fret);
+    const focus = targets.length ? targets : upcoming.filter((p) => p.fret);
+    if (focus.length) {
+      const low = Math.min(...focus.map((p) => p.fret));
+      const high = Math.max(...focus.map((p) => p.fret));
+      if (low < startFret || high >= startFret + count)
+        startFret = Math.max(1, Math.min(low - 1, frets - count + 1));
+    }
+    if (previous && previous.fret === startFret && previous.count === count && previous.plan === plan) return;
+    previous = { fret: startFret, count, plan };
+    const grid = document.createDocumentFragment();
+    const cell = (tag, cls, text, column, row) => {
+      const part = node(tag, cls, text);
+      part.style.gridColumn = String(column);
+      part.style.gridRow = String(row);
+      grid.append(part);
+      return part;
+    };
+    cell("span", "fret-number", "0", 1, 1);
+    for (let i = 0; i < count; i++) {
+      const fret = startFret + i;
+      cell("span", "fret-number", String(fret), i + 2, 1);
+      const bar = cell("i", "fret-bar", "", i + 2, "2 / -1");
+      if ([3, 5, 7, 9, 12, 15, 17, 19, 21].includes(fret)) bar.classList.add("inlay");
+      if (fret === 12) bar.classList.add("octave");
+    }
+    open.forEach((midi, index) => {
+      cell("span", "fret-tuning", pitchName(midi), 1, index + 2);
+      const wire = cell("i", "fret-wire", "", "2 / -1", index + 2);
+      wire.style.height = 0.7 + index * 0.24 + "px";
+    });
+    board.style.gridTemplateColumns = "35px repeat(" + count + ", minmax(0, 1fr))";
+    board.style.gridTemplateRows = "18px repeat(" + open.length + ", 21px)";
+    board.replaceChildren(grid);
+  }
+  function paint(time, active) {
+    const positions = active.map((n) => n.fingering).filter(Boolean);
+    const upcoming = destination(1, time)?.positions || [];
+    const describe = (all) => all.map(posName).join("，");
+    now.textContent = positions.length ? describe(positions) : "—";
+    next.textContent = upcoming.length ? "下一音  " + describe(upcoming) : "本段末尾";
+    back.disabled = !destination(-1, time);
+    forward.disabled = !upcoming.length;
+    for (const [pos, el] of tabMarks) el.classList.toggle("playing", positions.includes(pos));
+    drawBoard(positions, upcoming);
+    if (previous.current === now.textContent && previous.next === next.textContent) return;
+    previous.current = now.textContent;
+    previous.next = next.textContent;
+    for (const el of board.querySelectorAll(".fret-dot")) el.remove();
+    for (const [items, kind] of [[upcoming, "upcoming"], [positions, "current"]]) {
+      for (const p of items) {
+        if (kind === "upcoming" && positions.some((q) => q.string === p.string && q.fret === p.fret)) continue;
+        if (p.fret && (p.fret < startFret || p.fret >= startFret + count)) continue;
+        const dot = node("span", "fret-dot " + kind, String(p.fret));
+        dot.style.gridColumn = String(p.fret ? p.fret - startFret + 2 : 1);
+        dot.style.gridRow = String(p.string + 1);
+        dot.dataset.string = p.string;
+        dot.dataset.fret = p.fret;
+        dot.dataset.midi = p.note.midi;
+        board.append(dot);
+      }
+    }
+  }
+
+  return {
+    bind(tracks) {
+      if (tracks.length === options.length && tracks.every((t, i) =>
+        options[i].notes === t.notes && options[i].index === t.index)) return;
+      options = tracks;
+      choice.hidden = tracks.length <= 1;
+      title.hidden = !choice.hidden;
+      choice.replaceChildren(...tracks.map((t) => {
+        const option = node("option", "", t.name);
+        option.value = String(t.index);
+        return option;
+      }));
+      selectTrack(tracks.find((t) => t.notes === track?.notes) || tracks[0]);
+    },
+    get height() { return 28 + 14 * plan.spec.open.length; },
+    position(index, note) { return index === track.index ? plan.positions.get(note) : undefined; },
+    tab({ root, svg, text, stroke, notes, width, left, top }) {
+      count = width < 500 ? 7 : width < 820 ? 12 : 15;
+      startFret = Math.min(startFret, plan.spec.frets - count + 1);
+      const y = top + 18;
+      const g = svg("g", { class: "fret-tab", "data-voice": track.index % 6 }, root);
+      const open = plan.spec.open;
+      text(g, left - 55, y + (open.length - 1) * 7 + 4, "TAB", {
+        "font-size": 12, "font-weight": 650, "text-anchor": "middle",
+      });
+      for (let k = 0; k < open.length; k++) {
+        text(g, left - 22, y + k * 14 + 3, pitchName(open[k])[0], { "font-size": 10 });
+        stroke(g, "M" + (left - 12) + " " + (y + k * 14) + "H" + (width - 6), 0.65);
+      }
+      tabMarks = [];
+      for (const n of notes) {
+        const p = n.fingering;
+        if (!p) continue;
+        const key = svg("g", {
+          class: "fret-note", "data-time": n.start_s, "data-string": p.string, "data-fret": p.fret,
+          transform: "translate(" + n.x + " " + (y + (p.string - 1) * 14) + ")",
+        }, g);
+        svg("rect", { x: -8, y: -7, width: 16, height: 14, rx: 4 }, key);
+        text(key, 0, 4, String(p.fret), { "text-anchor": "middle", "font-size": 11 });
+        svg("title", {}, key).textContent = posName(p);
+        tabMarks.push([p, key]);
+      }
+    },
+    paint,
+  };
+}
