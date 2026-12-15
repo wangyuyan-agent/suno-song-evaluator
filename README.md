@@ -119,10 +119,13 @@ uv run song-eval serve --db runtime/song-eval.sqlite
 
 Open a project after local analysis, choose **Astra 听评**, select candidates
 and optionally a reference, then review the material and budget before sending.
-The optional **Suno 作曲方案** step targets standard Suno v6. It uses listening
-notes to suggest melodic changes, section prompts, copyable Styles, Advanced
-settings and one A/B change per actionable version. A supplemental plan for
-an old review sends text only. Earlier v6-mini results retain their labels.
+**Suno 作曲方案** defaults to standard **v6.1**. Choose **v6.0** (Suno v6)
+to refine a previous take or **v6.1-wild** to explore one change. The target
+affects only production advice. New v6.1 plans can include a separate bracketed
+production cue and optional MIDI guidance. Switch between saved plans for the
+same review for free, including read-only v6-mini history. A missing plan
+requires a separately confirmed text-only request. It uses the existing
+listening notes and leaves the recording and ranking untouched.
 
 In **项目总览**, choose a take to follow its score. Turn on **切换时跟随进度**
 to move between versions by relative position. In **听听差异**, the two time
@@ -180,7 +183,10 @@ For a part explicitly labeled guitar or bass, choose **吉他跟奏** or
 **贝斯跟奏**. The numbered staff follows the same playhead. Click a fret
 number to hear it, or use **上一音** and **下一音** to step between attacks
 within the active loop. Solid markers indicate the current notes and rings
-preview the next ones. Selecting a different view does not change the mix.
+preview the next ones. The strings move at the mapped note onsets. For local
+MIDI, channel pitch bends also drive the fretboard and synthesized audio.
+Motion follows playback, pauses with the player and respects reduced motion.
+Selecting a different view keeps the current mix.
 
 These are suggested positions derived from sounding pitches, assuming a
 standard six-string guitar or four-string bass with no capo. They do not
@@ -188,7 +194,8 @@ identify the performer's fingering or techniques. Unmapped notes stay on
 the staff. A generic plucked part does not automatically get a guitar label.
 
 For a local CLI preview, run `song-eval astra PROJECT --db runtime/song-eval.sqlite`.
-Append `--suno-plan` to include the composition step in that preview.
+Append `--suno-plan` to preview production and optionally
+`--suno-model v6.1-wild` to change the target (`v6.1`, `v6` or `v6.1-wild`).
 See the [Chinese workflow guide](docs/astra.md) for consent, prompt scope,
 limits, follow-ups, cost tracking and how to compare an edit with the original.
 
@@ -317,7 +324,7 @@ in process arguments or environment variables.
 The image downloads FFmpeg/ffprobe and libsndfile during build, then reproduces
 Python dependencies from `uv.lock`. Authentication is deliberately a single
 administrator account—there is no registration, RBAC, password recovery, MFA,
-brute-force rate limiting, or multi-tenant isolation in v0.6.1. The `/data`
+brute-force rate limiting, or multi-tenant isolation in v0.6.2. The `/data`
 volume persists SQLite state, intake media, upload retries, generated reports,
 and blind-review media.
 

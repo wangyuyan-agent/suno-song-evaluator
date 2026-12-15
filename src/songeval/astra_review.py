@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 
 from . import astra, astra_parts, astra_production
 from .astra import AstraError, Schema
@@ -41,6 +41,7 @@ class Span(Schema):
 class Request(Schema):
     mode: Literal["review", "ask", "duel", "production", "parts"] = "review"
     include_production: bool = False
+    suno_model: astra_production.SunoModel | None = None
     tracks: list[str] = Field(default_factory=list, max_length=24)
     intent: str = Field(default="", max_length=2000)
     target_brief_id: str | None = None
@@ -49,8 +50,17 @@ class Request(Schema):
     question: str = Field(default="", max_length=1200)
     excerpts: list[Span] = Field(default_factory=list, max_length=4)
 
+    @field_validator("suno_model", mode="before")
+    @classmethod
+    def canonical_model(cls, value):
+        return "v6" if value == "v6.0" else value
+
     @model_validator(mode="after")
     def check_scope(self):
+        if self.include_production or self.mode == "production":
+            self.suno_model = self.suno_model or astra_production.DEFAULT_MODEL
+        elif self.suno_model is not None:
+            raise ValueError("只有生成作曲方案时可以指定 Suno 目标模型")
         if self.mode == "review":
             if not self.tracks or len(set(self.tracks)) != len(self.tracks):
                 raise ValueError("请选择候选，不能重复")
@@ -159,9 +169,12 @@ class Plan:
             "model": astra.MODEL,
             "project_id": self.project_id,
             "run_id": self.run_id,
-            "request": spec.model_dump(exclude={"include_production"})
-            if not spec.include_production
-            else spec.model_dump(),
+            "request": spec.model_dump(
+                exclude=(
+                    {"include_production"} if not spec.include_production else set()
+                )
+                | ({"suno_model"} if not spec.suno_model else set())
+            ),
             "sources": {k: v.digest for k, v in self.sources.items()},
             "briefs": briefs,
             "facts": facts,
@@ -174,8 +187,9 @@ class Plan:
             cap = astra_parts.OUTPUT_LIMIT
         if self.production_inputs:
             scope["production_inputs"] = self.production_inputs
-            scope["production_prompt"] = astra_production.PROMPT
-            scope["suno_model"] = astra_production.SUNO_MODEL
+            scope["production_prompt"] = astra_production.prompt_for(spec.suno_model)
+            scope["production_version"] = astra_production.PLAN_VERSION
+            scope["suno_model"] = spec.suno_model
         return {
             "fingerprint": content_hash(scope),
             "model": astra.MODEL,
@@ -377,7 +391,7 @@ def prepare(
         }
     if history:
         for group in astra_production.batches(inputs):
-            astra_production.payload(history, inputs, group)
+            astra_production.payload(history, inputs, group, request.suno_model)
     return Plan(
         manifest.project_id, report.run.id, request, sources, target, history, inputs
     )
@@ -710,7 +724,10 @@ def review(plan: Plan, call) -> dict:
     if plan.production_inputs:
         try:
             result["production"] = astra_production.produce(
-                astra_production.evidence(result), plan.production_inputs, call
+                astra_production.evidence(result),
+                plan.production_inputs,
+                call,
+                request.suno_model,
             )
         except AstraError as exc:
             # 选版已经通过校验，附加步骤失败不能抹去这次听评。
@@ -725,7 +742,7 @@ def followup(plan: Plan, call) -> dict:
             "mode": spec.mode,
             "review_id": spec.review_id,
             "production": astra_production.produce(
-                plan.history, plan.production_inputs, call
+                plan.history, plan.production_inputs, call, spec.suno_model
             ),
         }
     clips = [

@@ -1189,6 +1189,13 @@ def astra_command(
         bool,
         typer.Option("--suno-plan", help="Add a text-only Suno plan after the review"),
     ] = False,
+    suno_model: Annotated[
+        str | None,
+        typer.Option(
+            "--suno-model",
+            help="Target for --suno-plan: v6.1 (default), v6 or v6.1-wild",
+        ),
+    ] = None,
     library_root: Annotated[
         list[Path] | None,
         typer.Option("--library-root", help="Trusted audio directory"),
@@ -1205,8 +1212,10 @@ def astra_command(
     ] = None,
 ) -> None:
     """Preview locally by default. Requires both confirmation and budget to send."""
-    if request_file and (track or suno_plan):
-        raise typer.BadParameter("Use include_production and tracks inside --request")
+    if request_file and (track or suno_plan or suno_model is not None):
+        raise typer.BadParameter(
+            "Use include_production, suno_model and tracks inside --request"
+        )
     if (budget is None) != (confirmation is None):
         raise typer.BadParameter(
             "Include both --confirm-audio-and-cost and --budget-usd"
@@ -1228,7 +1237,9 @@ def astra_command(
                     if a.raw_payload.get("analysis_role")
                     not in {"lineage_only", "reference_only"}
                 ]
-                spec = AstraRequest(tracks=selected, include_production=suno_plan)
+                spec = AstraRequest(
+                    tracks=selected, include_production=suno_plan, suno_model=suno_model
+                )
             if confirmation is None:
                 preview = studio.plan(project_id, spec).preview()
                 value = {

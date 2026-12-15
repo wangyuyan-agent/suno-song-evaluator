@@ -6,6 +6,7 @@ import html
 import re
 
 from .astra import AstraError
+from .astra_production import PROFILES
 from .models import ProjectManifest
 from .reporting import _time
 
@@ -46,7 +47,7 @@ def _production(plan: dict, titles: dict) -> list[str]:
     model = "v6-mini" if plan["version"] == 1 else plan["suno_model"]
     lines = [
         f"## Suno 作曲方案 · {model}"
-        + ("（历史）" if model == "v6-mini" else "（标准版 · Pro / Premier）"),
+        + ("（历史）" if model == "v6-mini" else f"（{PROFILES[model][0]}）"),
         {
             "recommend": "首选也可以继续打磨。",
             "none": "整批不采用，以下只提供下一版的思路。",
@@ -54,7 +55,7 @@ def _production(plan: dict, titles: dict) -> list[str]:
         }[plan["decision"]],
         "依据原听评笔记整理，未再次发送音频。参数是新一轮试验起点，不能保证生成效果。",
         f"在 Songs → Advanced 选择 {model}，复用原曲提示时请再次核对模型。"
-        "保持原词顺序与字句。以下说明请勿粘进 Lyrics。手动生成会消耗 Suno credits。",
+        "保持原词顺序与字句，中文说明勿粘进 Lyrics。手动生成会消耗 Suno credits。",
     ]
     for item in sorted(
         plan["songs"].values(), key=lambda i: list(ROLES).index(i["role"])
@@ -77,6 +78,15 @@ def _production(plan: dict, titles: dict) -> list[str]:
         if recipe["exclude"]:
             lines.extend(["**Exclude · 如有此栏**", "> " + _text(recipe["exclude"])])
         lines.append("Lyrics · " + _text(recipe["lyrics_direction"]))
+        if cue := recipe.get("production_cue"):
+            lines.extend(
+                [
+                    "**段落制作标记** · 在对应段落前另起一行，保留原词。",
+                    f"`{cue}`",
+                ]
+            )
+        if midi := recipe.get("midi_direction"):
+            lines.append("MIDI 引导（可选） · " + _text(midi))
         if recipe["section_prompt"]:
             lines.extend(
                 ["**局部编辑 · 仅当可用时**", "> " + _text(recipe["section_prompt"])]

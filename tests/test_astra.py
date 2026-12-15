@@ -120,6 +120,12 @@ def suno_plan(data):
                     "styles": "Solo piano, a rising motif with a soft pickup.",
                     "exclude": "percussion",
                     "lyrics_direction": "保持原词",
+                    "production_cue": None
+                    if data["suno_model"] == "v6"
+                    else "[Chorus: ease the guitar under the lead]",
+                    "midi_direction": "如已有 MIDI，使用副歌动机"
+                    if data["suno_model"] == "v6.1"
+                    else None,
                     "section_prompt": "Keep the melody, let the phrase breathe.",
                     "weirdness": 30,
                     "weirdness_reason": "先留住原旋律动机",
@@ -822,6 +828,9 @@ def test_cli_default_is_preview_and_matches_web(tmp_path, provider, spec, client
     preview = runner.invoke(app, args)
     assert preview.exit_code == 0, preview.output
     assert json.loads(preview.output)["calls"] == 5
+    wild = runner.invoke(app, args + ["--suno-plan", "--suno-model", "v6.1-wild"])
+    assert wild.exit_code == 0 and json.loads(wild.output)["suno_model"] == "v6.1-wild"
+    assert runner.invoke(app, args + ["--suno-model", "v6"]).exit_code != 0
     path = tmp_path / "scope.json"
     path.write_text(json.dumps(spec, ensure_ascii=False))
     args += ["--request", str(path)]
@@ -1020,32 +1029,78 @@ def test_ask_and_duel_can_replay_only_authorized_reference_window(
         assert client.post(BASE + "/preview", json=bad).status_code == 422
 
 
+def test_suno_versions_share_review_but_not_confirmation_or_text_result(
+    client, spec, provider
+):
+    review = wait(client, submit(client, spec))
+    follow = {"mode": "production", "review_id": review["id"]}
+    models = ("v6.1", "v6", "v6.1-wild")
+    quotes = {m: payload(client, {**follow, "suno_model": m}) for m in models}
+    assert len({q["fingerprint"] for q in quotes.values()}) == 3
+    assert payload(client, follow)["fingerprint"] == quotes["v6.1"]["fingerprint"]
+    alias = {**follow, "suno_model": "v6.0"}
+    assert payload(client, alias)["fingerprint"] == quotes["v6"]["fingerprint"]
+    for bad in ({"suno_model": "v6-mini", **follow}, {"suno_model": "v6.1", **spec}):
+        assert client.post(BASE + "/preview", json=bad).status_code == 422
+    forged = {**quotes["v6"], "request": quotes["v6.1"]["request"]}
+    assert client.post(BASE + "/jobs", json=forged).status_code == 422
+    assert len(provider.calls) == 5
+    for index, model in enumerate(models, 6):
+        p = quotes[model]["request"]
+        job = wait(client, submit(client, p))
+        plan = job["result"]["production"]
+        assert plan["suno_model"] == model and plan["version"] == 3
+        assert len(provider.calls) == index and not audio(provider.calls[-1])
+        assert metadata(provider.calls[-1])["suno_model"] == model
+        assert f"目标模型为 Suno {model}。" in str(provider.calls[-1])
+        assert (
+            model
+            == next(
+                r
+                for r in client.get(BASE + "/jobs").json()["jobs"]
+                if r["id"] == job["id"]
+            )["suno_model"]
+        )
+        report = client.get(f"{BASE}/jobs/{job['id']}/notes.md").text
+        assert f"Advanced 选择 {model}" in report
+        assert ("[Chorus:" in report) == (model != "v6")
+        assert submit(client, alias if model == "v6" else p) == job["id"]
+    assert (
+        client.get(BASE + "/jobs/" + review["id"]).json()["result"] == review["result"]
+    )
+    assert len(provider.calls) == 8
+
+
 def test_suno_plan_is_confirmed_text_only_and_cached(
     client, provider, spec, monkeypatch
 ):
     full = {**spec, "include_production": True}
     preview = client.post(BASE + "/preview", json=full).json()
     assert preview["production_calls"] == 1 and preview["calls"] == 6
-    assert preview["suno_model"] == "v6"
+    assert preview["suno_model"] == "v6.1"
     assert preview["audio_seconds"] == 51.9
     assert preview["fingerprint"] != payload(client, spec)["fingerprint"]
     assert not provider.calls
     job = wait(client, submit(client, full))
     plan = job["result"]["production"]
     assert set(plan["songs"]) == {"T01", "T02"}
-    assert plan["suno_model"] == "v6" and plan["version"] == 2
+    assert plan["suno_model"] == "v6.1" and plan["version"] == 3
     body = provider.calls[-1]
     assert body["text"]["format"]["name"] == "SunoPlan" and not audio(body)
     assert len(provider.calls) == 6 and body["store"] is False
     assert metadata(body)["brief"]["lyrics"] == "仅在复听时给出"
-    assert metadata(body)["suno_model"] == "v6" and "v6-mini" not in str(body)
+    assert metadata(body)["suno_model"] == "v6.1" and "v6-mini" not in str(body)
     assert "私密标题" not in str(body) and "raw_payload" not in str(body)
     assert not any(artifact in str(body) for artifact in spec["tracks"])
     assert plan["songs"]["T01"]["point"]["start_s"] == 1.2
     assert plan["songs"]["T01"]["recorded"] == {}
     report = client.get(f"{BASE}/jobs/{job['id']}/notes.md").text
     assert "Suno 作曲方案" in report and "副歌开头" in report
-    assert "Advanced 选择 v6" in report and "v6-mini" not in report
+    assert "Advanced 选择 v6.1" in report and "v6-mini" not in report
+    assert (
+        "[Chorus: ease the guitar under the lead]" in report
+        and "使用副歌动机" in report
+    )
     assert "Weirdness 30%" in report and "Style Influence 80%" in report
     assert "对照 B" in report and "丢掉旋律则放弃" in report
 
@@ -1083,6 +1138,8 @@ def test_suno_plan_is_confirmed_text_only_and_cached(
         "language",
         "wrong_type",
         "unchanged",
+        "cue_missing",
+        "cue_format",
     ],
 )
 def test_suno_error_keeps_the_review(client, spec, provider, problem):
@@ -1099,6 +1156,10 @@ def test_suno_error_keeps_the_review(client, spec, provider, problem):
                 first["recipe"]["styles"] = "Keep the guitar out of th"
             elif problem == "language":
                 first["recipe"]["section_prompt"] = "Sustain the word 夜 for one beat."
+            elif problem == "cue_missing":
+                first["recipe"]["production_cue"] = None
+            elif problem == "cue_format":
+                first["recipe"]["production_cue"] = "[Chorus] pasted lyrics [Verse]"
             elif problem == "wrong_type":
                 first["recipe"]["experiment"]["alternative"] = "30%"
             else:
@@ -1488,11 +1549,22 @@ def test_legacy_suno_recipe_remains_explicitly_historical(
     import sqlite3
 
     previous = wait(client, submit(client, spec))
-    follow = {"mode": "production", "review_id": previous["id"]}
+    follow = {"mode": "production", "review_id": previous["id"], "suno_model": "v6"}
     job = wait(client, submit(client, follow))
     result = job["result"]
     plan = result["production"]
-    assert plan.pop("suno_model") == "v6"
+    assert plan["suno_model"] == "v6"
+    plan["version"] = 2
+    for song in plan["songs"].values():
+        song["recipe"].pop("production_cue")
+        song["recipe"].pop("midi_direction")
+    with sqlite3.connect(tmp_path / "suite.db") as connection:
+        connection.execute(
+            "UPDATE astra_jobs SET result=? WHERE id=?", (json.dumps(result), job["id"])
+        )
+    assert client.get(BASE + "/jobs/" + job["id"]).json()["result"] == result
+    assert "Advanced 选择 v6" in client.get(f"{BASE}/jobs/{job['id']}/notes.md").text
+    plan.pop("suno_model")
     for version, state in ((1, "succeeded"), (2, "failed"), (0, "failed")):
         plan["version"] = version
         with sqlite3.connect(tmp_path / "suite.db") as connection:

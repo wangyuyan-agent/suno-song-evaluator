@@ -20,6 +20,7 @@ window.createSunoSheet = ({
   onSwitch,
   phrase,
   recheck,
+  preferredTrack,
 }) => {
   const archived = plan.version === 1;
   const model = archived ? "v6-mini" : plan.suno_model;
@@ -70,7 +71,7 @@ window.createSunoSheet = ({
       "score-colophon"
     )
   );
-  sheet.id = "ear-production";
+  sheet.dataset.model = model;
   const copy = (label, text, target) =>
     button(label, {
       variant: "quiet",
@@ -207,6 +208,8 @@ window.createSunoSheet = ({
       ...(r.exclude ? ["Exclude（如有此栏）", r.exclude] : []),
       "Lyrics · 沿用原词。以下仅为说明",
       r.lyrics_direction,
+      ...(r.production_cue ? ["段落制作标记 · 对应段落前单独一行", r.production_cue] : []),
+      ...(r.midi_direction ? ["MIDI 引导（可选）", r.midi_direction] : []),
       ...(r.section_prompt ? ["局部编辑 · 仅改选定段落", r.section_prompt] : []),
       "More Options",
       "Weirdness " + r.weirdness + "%",
@@ -221,6 +224,10 @@ window.createSunoSheet = ({
       "score-prompts",
       field("Styles", r.styles),
       r.exclude ? field("Exclude", r.exclude, "仅在有该栏时使用。没有时可跳过。") : null,
+      r.production_cue
+        ? field("段落制作标记", r.production_cue, "在对应段落前单独一行。复制原词时不会自动插入。")
+        : null,
+      r.midi_direction ? part("MIDI 引导 · 可选", r.midi_direction) : null,
       box(
         "score-lyrics",
         bold("Lyrics"),
@@ -239,7 +246,7 @@ window.createSunoSheet = ({
             line(
               archived
                 ? "从原曲核对完整乐句。没有局部编辑入口就用上面的整曲 Styles。"
-                : "选中原曲中这句前后的完整乐句。用 v6 文字编辑描述想改的细节，回听接缝和没改的段落。没有局部编辑入口时，可用上面的整曲 Styles。"
+                : "选中原曲中这句前后的完整乐句。用 " + model + " 文字编辑描述想改的细节，回听接缝和没改的段落。没有局部编辑入口时，可用上面的整曲 Styles。"
             ),
             field("局部提示词", r.section_prompt)
           )
@@ -275,7 +282,7 @@ window.createSunoSheet = ({
           line(
             archived
               ? "此份历史方案按 v6-mini 编写，原有参数已保留。"
-              : "Suno → Songs → Advanced → v6（标准版，需 Pro 或 Premier）。复用原曲提示时，重新核对模型和原词。"
+              : "Suno → Songs → Advanced → " + model + "。复用原曲提示时，重新核对模型和原词。可用选项以你的账号为准。"
           )
         ),
         copy("复制试验清单", starter)
@@ -318,6 +325,6 @@ window.createSunoSheet = ({
     );
     tabs.append(tab);
   }
-  render(songs[0]);
+  render(songs.find((s) => s.track === preferredTrack) || songs[0]);
   return sheet;
 };

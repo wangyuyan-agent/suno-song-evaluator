@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.6.2 - 2026-12-15
+
+- Default new Suno production plans to v6.1. Choose standard v6 or
+  v6.1-wild for a different take on the same listening evidence. A new
+  plan requires confirmation, uses text only when based on a saved review
+  and preserves the old plans, including v6-mini.
+- Keep bracketed section cues and optional MIDI guidance separate from
+  lyrics and Styles in v6.1 plans. Include the selected model in the CLI,
+  budget preview, confirmation, history, copy actions and Markdown export.
+- Animate individual guitar and bass strings on the playback clock, with
+  reduced motion support. Local MIDI pitch wheel events and bend range
+  changes drive the fretboard and audio synthesis together.
+- Check per-string motion and model switching in the browser and measure
+  active tracks and playback drift from a single audio clock sample.
+
 ## 0.6.1 - 2026-12-15
 
 - Update the CA bundle and affected test and optional transcription

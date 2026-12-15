@@ -33,6 +33,47 @@ function clipped(midi, a, b, span) {
   return end_s > start_s ? { midi, start_s, end_s } : null;
 }
 
+// 弯音按通道生效。按 RPN 0,0 读取范围，缺省为上下两个半音。
+// 累计与原速的时间差，分块合成或中途跳入也能恢复相同的相位。
+function pitchCurve(controls, time, offset) {
+  let msb = 127, lsb = 127, coarse = 2, fine = 0, wheel = 0;
+  const curve = [];
+  for (const { tick, op, m, vel } of controls.sort((a, b) => a.tick - b.tick)) {
+    if (op === 14) wheel = (vel << 7) + m - 8192;
+    else if (m === 101) msb = vel;
+    else if (m === 100) lsb = vel;
+    else if (m === 98 || m === 99) msb = lsb = 127;
+    else if (m === 121) {
+      msb = lsb = 127;
+      wheel = 0;
+    } else if (!msb && !lsb) {
+      if (m === 6) coarse = vel;
+      if (m === 38) fine = Math.min(99, vel);
+    }
+    const semitones = (coarse + fine / 100) * wheel / 8192;
+    const at = time(tick) + offset;
+    if (curve.at(-1)?.time === at) curve.pop();
+    const last = curve.at(-1);
+    if (semitones === (last?.semitones ?? 0)) continue;
+    curve.push({ time: at, semitones, rate: 2 ** (semitones / 12), delta: pitchDelta(last, at) });
+  }
+  return curve;
+}
+
+function pitchDelta(point, time) {
+  return point ? point.delta + (time - point.time) * (point.rate - 1) : 0;
+}
+
+function pitchAt(points, time) {
+  let lo = 0, hi = points.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (points[mid].time <= time) lo = mid + 1;
+    else hi = mid;
+  }
+  return points[lo - 1];
+}
+
 // 标准 MIDI 的全局速度图。格式 1 中速度标记通常在不含任何音符的第一轨。
 async function readMidi(file, span) {
   check(file.size <= 8 * 1024 * 1024, "单个 MIDI 文件请控制在 8 MB 以内。");
@@ -46,7 +87,7 @@ async function readMidi(file, span) {
     "仅支持按拍记时的标准 MIDI 格式 0 或 1。"
   );
   const tempos = [{ tick: 0, value: 500000 }],
-    voices = [];
+    voices = [], controls = new Map();
   const decoder = new TextDecoder();
   let offset = 8 + v.getUint32(4),
     total = 0,
@@ -120,6 +161,10 @@ async function readMidi(file, span) {
         const prev = banks.get(channel) || 0;
         banks.set(channel, m === 0 ? (vel << 7) | (prev & 127) : (prev & ~127) | vel);
       }
+      if (channel !== 9 && (op === 14 || (op === 11 && [6, 38, 98, 99, 100, 101, 121].includes(m)))) {
+        if (!controls.has(channel)) controls.set(channel, []);
+        controls.get(channel).push({ tick, op, m, vel });
+      }
       if (op === 12) programs.set(channel, banks.get(channel) ? undefined : gmSounds[m]);
       if (op !== 8 && op !== 9) continue;
       const key = channel * 128 + m;
@@ -137,6 +182,7 @@ async function readMidi(file, span) {
       voices.push({
         name: name + (tracks.size > 1 ? " · " + (channel + 1) : ""),
         instrument,
+        channel,
         percussion: channel === 9,
         events,
       });
@@ -160,7 +206,11 @@ async function readMidi(file, span) {
     const t = tempos[low];
     return t.seconds + ((tick - t.tick) * t.value) / (ppq * 1e6);
   };
-  const parts = voices.map(({ name, events, percussion, instrument }) => {
+  const curves = new Map();
+  for (const [channel, points] of controls)
+    curves.set(channel, pitchCurve(points, time, span.offset));
+  const parts = voices.map(({ name, events, percussion, instrument, channel }) => {
+    const bends = curves.get(channel);
     const notes = [];
     const performance = [];
     const sounds = new Set();
@@ -180,6 +230,10 @@ async function readMidi(file, span) {
           velocity,
           sound || instrument || name,
         ]);
+        if (bends?.length) {
+          const attack = performance.at(-1)[1];
+          performance.at(-1).push(pitchDelta(pitchAt(bends, attack), attack));
+        }
         if (sound) sounds.add(sound);
       }
     }
@@ -188,6 +242,7 @@ async function readMidi(file, span) {
     return {
       name,
       performance,
+      ...(bends?.length ? { bends } : {}),
       notes,
       percussion,
       instrument: instrument || (gm ? "GM · " + gm : ""),
@@ -410,13 +465,13 @@ async function waveChunk(file, start, end, offset) {
   return { rate, output };
 }
 
-// MIDI 只有音符。用不同包络和泛音试听节奏、声线及和弦，不伪装成演唱录音。
-function midiChunk(events, percussion, start, end) {
+// 本地 MIDI 用包络和泛音合成，弯音与指板共用同一条曲线。
+function midiChunk(events, percussion, start, end, bends) {
   const rate = 32000;
   const samples = new Float32Array(Math.round(end * rate) - Math.round(start * rate));
   const tau = 2 * Math.PI;
   const harmonics = [1, 0.32, 0.16, 0.07];
-  for (const [midi, attack, off, velocity, name] of events) {
+  for (const [midi, attack, off, velocity, name, initial = 0] of events) {
     const pitched = !percussion;
     const pluck = /吉他|弹拨|拨弦|筝|琴弦|贝斯|guitar|bass|pluck/i.test(name);
     const sustained =
@@ -432,6 +487,7 @@ function midiChunk(events, percussion, start, end) {
     );
     const t0 = Math.round(start * rate) / rate - attack;
     if (lo >= hi) continue;
+    let k = -1;
     for (let i = lo; i < hi; i++) {
       const t = Math.max(0, t0 + i / rate);
       if (!pitched) {
@@ -444,13 +500,21 @@ function midiChunk(events, percussion, start, end) {
         samples[i] += amp * hit * Math.exp(-(kick ? 16 : hat ? 38 : 21) * t);
         continue;
       }
-      const phase = tau * f * t + (sustained ? 0.09 * Math.sin(32 * t) : 0);
+      let elapsed = t, frequency = f;
+      if (bends?.length) {
+        const at = t + attack;
+        while (k + 1 < bends.length && bends[k + 1].time <= at) k++;
+        elapsed += pitchDelta(bends[k], at) - initial;
+        if (k >= 0) frequency *= bends[k].rate;
+      }
+      if (frequency >= rate * 0.46) continue;
+      const phase = tau * f * elapsed + (sustained ? 0.09 * Math.sin(32 * t) : 0);
       const envelope =
         Math.min(1, t / (sustained ? 0.024 : 0.003)) *
         Math.exp((-Math.max(0, t - duration) * 6) / release);
       const decay = sustained ? 0.08 : pluck ? 3.8 : 1.1;
       let value = Math.sin(phase);
-      for (let h = 2; h <= 4 && f * h < rate * 0.46; h++) {
+      for (let h = 2; h <= 4 && frequency * h < rate * 0.46; h++) {
         value += harmonics[h - 1] * Math.sin(phase * h) * Math.exp(-t * decay * (h - 1) * 0.8);
       }
       samples[i] += value * amp * envelope * Math.exp(-decay * t);
@@ -459,12 +523,12 @@ function midiChunk(events, percussion, start, end) {
   return { rate, output: [samples] };
 }
 
-async function renderChunk({ id, file, start, end, offset, events, percussion }) {
+async function renderChunk({ id, file, start, end, offset, events, percussion, bends }) {
   try {
     check(end > start && end - start <= 8.001, "分轨片段时间无效。");
     const result = file
       ? await waveChunk(file, start, end, offset)
-      : midiChunk(events, percussion, start, end);
+      : midiChunk(events, percussion, start, end, bends);
     self.postMessage(
       { id, ...result },
       result.output.map((v) => v.buffer)

@@ -48,6 +48,8 @@
 
 有分谱的乐句会在上方列出乐器与人声。点 **主唱** 就能单听主唱并跟着这一行看谱，也可以直接点五线谱左侧的声部名。再次点同一名称可暂停。点 **组合**，再依次点选要一起听的声部。再点一次可从组合移除，全部移除时停止播放。**声部音量** 可以分别调节各轨。点 **只听伴奏** 会选中列表里标作器乐的声部。**原曲** 恢复录音并显示所有谱行，**总谱** 回到混音的高低两行。
 
+**吉他和贝斯跟奏**。在带有明确乐器名的分谱里打开跟奏。六线谱或四线谱标出当前发声的弦，指板按每个音的起点分别回弹，实心点标记当前音，空圈预告下一音。导入含弯音轮数据的 MIDI 时，指板和合成试听跟随通道弯音，默认范围为上下两个半音，也支持 RPN 0,0 指定的范围。只有音符的分谱按起音示意，无法据此确定扫弦方向、推弦、揉弦或演奏者的真实指法。暂停或开启系统的减少动态效果可静态看谱。
+
 **先看声音来源。** 导入独立 WAV 时，浏览器按同一时钟读取选中轨道的实际声音，包括人声。MIDI 按音符和力度合成，无法还原歌手音色。只有混音时，页面会标出用的是 **Demucs 本机分离** 还是 **乐谱引导分离**。两者都会受重叠音、呼吸和混响影响，可能串音或丢失细节。需要听完整编曲时请点 **原曲**。如果低音可能来自吉他的低弦，页面会写「低音拨弦 · 具体乐器待确认」，可展开 **听辨依据** 查看理由。
 
 回听已有分谱不会再次调用 Astra。混音分离只读取已确认的选段，在进程内复用最多 48 MiB 的试听缓存，不另存音频。录音变化时会停止并提示重新核对。点音符、翻行、循环都沿用当前试听组合。切回原曲时接续同一位置，在当前谱面再次点选声部，会沿用刚才调好的音量。
@@ -69,11 +71,17 @@
 
 ### 把听评带回 Suno
 
-网页新听评默认选中 **选版后附上 Suno 作曲方案**。可取消勾选。选版结束后，Astra 根据听评摘录、目标歌词、创作要求和可用的原始滑杆记录提炼方案。目标相同的版本每四首以内一组，每组最多增加一次纯文字请求。预览会列出范围、调用数与费用。旧听评也可点 **预览作曲方案用量** 单独补做，音频无需重发。方案未通过校验时，已有选版和听评仍保留。
+网页新听评默认选中 **选版后附上 Suno 作曲方案**。可取消勾选。选版结束后，Astra 根据听评摘录、目标歌词、创作要求和可用的原始滑杆记录提炼方案。目标相同的版本每四首以内一组，每组最多增加一次纯文字请求。预览会列出范围、调用数与费用。在旧听评中切换目标模型，标有 **已生成** 的方案可以直接读、复制或导出。缺少的方案可先预览，再单独确认文字请求和预算，音频无需重发。方案未通过校验时，已有选版和听评仍保留。
+
+新听评默认使用标准 **v6.1**。目标模型只影响制作建议。听评、选版和已有候选都保持原样。先核对自己在 Suno 里可选的模型，参见 [Suno 的 v6.1 与 Wild 说明](https://help.suno.com/en/articles/15140993)。
+
+- **v6.1** 适合精修。按建议把英文方括号标记单独放在对应段落之前，原词和 Styles 仍可分别复制。若需保留具体动机且手头有核对过的 MIDI，可参考附带的引导建议。
+- **v6.0** 对应 Suno 的 [标准 v6](https://help.suno.com/en/articles/13924737)。沿用整曲 Styles 和局部编辑句，便于同旧版对照。旧版 v6-mini 仅供查看和导出。
+- **v6.1-wild** 用来探索一种变化，例如保留原词和节奏，尝试新的旋律走向。先约定回听重点和退回原版的条件。
 
 1. 在 **Suno 作曲方案** 按版本切换。即使是首选，也先听具体问题，再看旋律动机、句读、配器和要保留的细节。整组都不采用时，仍可逐版寻找值得重写的地方。证据不足时先核实，保留原版或暂缓判断时不给生成参数。
 2. 如果值得再试，在 Suno 的 Songs → Advanced 里对照方案 A。可从自己的作品使用 [Reuse Prompt](https://help.suno.com/en/articles/2417409)。把英文风格词复制到 Styles，确认 Lyrics 仍是原词。演唱建议不要粘进歌词。仅在编辑器有相应入口时使用 [Exclude](https://help.suno.com/en/articles/3161921) 或 [Replace Section](https://help.suno.com/en/articles/3271873)。先按原录音确认局部边界。
-3. 新方案以 [标准 v6](https://help.suno.com/en/articles/13924737) 为目标。先核对账号中可用的型号，旧版 v6-mini 方案保留在历史中。局部编辑指令说明修改范围及其余要保留的内容。More Options 给出 Weirdness 和 Style Influence 的起点与理由。精修时 Variety 设为 0，重写时可用 Normal。Vocal Gender、Duration 按目标选。初试关闭 Max Mode 与 Personalize，长曲或贴近原版的 Cover 定稿时再考虑额外付费的 Max Mode。可查 [Suno 创意滑杆](https://help.suno.com/en/articles/6141377) 和 [v6 说明](https://help.suno.com/en/articles/13924481)。历史原始字段单列，缺失时保留未知。
+3. 滑杆建议是对照实验的起点。局部编辑指令说明修改范围及其余要保留的内容。More Options 给出 Weirdness 和 Style Influence 的起点与理由。精修时 Variety 设为 0，重写时可用 Normal。Vocal Gender、Duration 按目标选。初试关闭 Max Mode 与 Personalize，长曲或贴近原版的 Cover 定稿时再考虑额外付费的 Max Mode。可查 [Suno 创意滑杆](https://help.suno.com/en/articles/6141377) 和 [v6 说明](https://help.suno.com/en/articles/13924481)。历史原始字段单列，缺失时保留未知。
 4. B 只替换一个滑杆或一份 Styles，其他条件保持不变。按“对照听什么”和“何时退回”回听同一句。Suno 有随机性，单次结果无法证明因果。复制清单、导出和本地复核不消耗 Suno credits。手动在 Suno 生成会消耗额度。
 
 ### 改出新版后
@@ -155,14 +163,15 @@ uv run song-eval serve --db runtime/song-eval.sqlite
 song-eval astra PROJECT --db runtime/song-eval.sqlite --suno-plan
 ```
 
-CLI 中 `--suno-plan` 可选，省略时只做听评。使用 `--request` 时改在 JSON 里填写 `include_production`。
+CLI 中 `--suno-plan` 可选，省略时只做听评。配合 `--suno-model` 可选 `v6.1`（默认）、`v6`（也接受 `v6.0`）或 `v6.1-wild`。使用 `--request` 时改在 JSON 里填写 `include_production` 和 `suno_model`。
 
-核对内容后，在同一命令后追加 `--confirm-audio-and-cost FINGERPRINT --budget-usd 4` 才允许发送。把 `FINGERPRINT` 换成预览返回的值。高级用法可用 `--request scope.json` 提供以下内容，不能同时使用 `--track` 或 `--suno-plan`。场景、候选、材料或分析轮次变动后需要重新预览。
+核对内容后，在同一命令后追加 `--confirm-audio-and-cost FINGERPRINT --budget-usd 4` 才允许发送。把 `FINGERPRINT` 换成预览返回的值。高级用法可用 `--request scope.json` 提供以下内容，不能同时使用 `--track`、`--suno-plan` 或 `--suno-model`。模型、场景、候选、材料或分析轮次变动后需要重新预览。
 
 ```json
 {
   "mode": "review",
   "include_production": true,
+  "suno_model": "v6.1",
   "tracks": ["artifact_A", "artifact_B"],
   "target_brief_id": "brief_v2",
   "intent": "请判断最后一遍副歌的变化是否成立。",
@@ -170,7 +179,7 @@ CLI 中 `--suno-plan` 可选，省略时只做听评。使用 `--request` 时改
 }
 ```
 
-只补做已完成听评的作曲方案时，提供 `{"mode":"production","review_id":"astra_REVIEW_ID"}`。指纹与费用确认仍然适用。
+只补做已完成听评的作曲方案时，提供 `{"mode":"production","review_id":"astra_REVIEW_ID","suno_model":"v6.1-wild"}`。指纹与费用确认仍然适用。
 
 只听辨一个选段的乐器分谱时，使用同一轮已完成听评中的录音。发起方式与其他任务相同。
 

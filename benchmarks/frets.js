@@ -81,11 +81,37 @@ async (anchor) => {
       check(first.matches && first.sync && first.overflow <= 1, "弦位、音高或布局错误");
       await button(i).click();
       await page.waitForFunction(() => window.guitarStarts.length > 0);
+      // 在同一次起音内观察连续两帧，不能仅凭品号或颜色判定弦振生效。
+      const moving = await page.waitForFunction(() => {
+        const host = document.querySelector("phrase-score .fret-guide");
+        const lines = [...host.querySelectorAll(".fret-wire path")];
+        for (const dot of host.querySelectorAll(".fret-dot.current")) {
+          const path = lines[Number(dot.dataset.string) - 1];
+          const d = path?.getAttribute("d");
+          if (!path?.classList.contains("sounding") || !d.includes("C")) continue;
+          const last = window.lastWire;
+          window.lastWire = { dot, d };
+          if (last?.dot === dot && last.d !== d &&
+              host.closest("phrase-score").querySelector(".fret-tab path.sounding"))
+            return { wires: lines.length, string: +dot.dataset.string, fret: +dot.dataset.fret };
+        }
+        return false;
+      }, null, { timeout: 15000 });
+      const motion = await moving.jsonValue();
+      await moving.dispose();
+      check(motion.wires === 6, "吉他弦数不正确");
+      const flat = () => panel.locator(".fret-wire path").evaluateAll((paths) =>
+        paths.length === 6 && paths.every((p) => p.getAttribute("d") === "M0 0H1000"));
       await score.locator(".play-score").click();
+      check(await flat(), "暂停后仍有弦振");
       await score.locator(".phrase-staff").press("Home");
+      await page.emulateMedia({ reducedMotion: "reduce" });
       const before = await page.evaluate(() => window.guitarStarts.length);
       await panel.getByRole("button", { name: "下一音" }).click();
       await page.waitForFunction((n) => window.guitarStarts.length > n, before);
+      await score.locator(".fret-note.playing").first().waitFor();
+      check(await flat(), "减少动态效果时仍有弦振");
+      await page.emulateMedia({ reducedMotion: "no-preference" });
       await score.locator(".play-score").click();
       const state = await checkPositions();
       check(state.marks && state.matches && state.sync && state.overflow <= 1, "逐音定位错误");
@@ -113,7 +139,7 @@ async (anchor) => {
         }
       }
       check(!errors.length && streams === 1 && additional === 0, "请求或播放异常 " + errors.join(", "));
-      reports.push({ width, marks: state.marks, pitch: state.matches, sync: state.sync, streams, additional });
+      reports.push({ width, marks: state.marks, pitch: state.matches, sync: state.sync, motion, streams, additional });
     } finally {
       await context.close();
     }

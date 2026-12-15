@@ -32,7 +32,15 @@ from fastapi.responses import (
 )
 from pydantic import BaseModel, Field, field_validator
 
-from . import __version__, astra_jobs, note_trace, overture, part_audio, playback
+from . import (
+    __version__,
+    astra_jobs,
+    astra_production,
+    note_trace,
+    overture,
+    part_audio,
+    playback,
+)
 from .analyzer import ProjectAnalyzer
 from .astra import AstraError
 from .audio import audio_identity
@@ -1144,7 +1152,11 @@ def create_app(
             item["parent_state"] == "unknown" for item in candidates
         )
         return {
-            "astra": {**astra_jobs.status(), "jobs": studio.list(project_id)},
+            "astra": {
+                **astra_jobs.status(),
+                **astra_production.catalog(),
+                "jobs": studio.list(project_id),
+            },
             "project": {
                 "id": manifest.project_id,
                 "title": manifest.title,

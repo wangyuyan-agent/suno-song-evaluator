@@ -1205,7 +1205,11 @@ window.createPartControls = ({
     },
     refresh,
     displayed,
-    paint(t, from, to) {
+    paint(t, from, to, running) {
+      if (!fretHost.hidden && fretGuide) {
+        const audible = !selected.size || (!mixer?.loading && mixer?.volume(fretGuide.index) > 0);
+        fretGuide.motion(t, running && audible);
+      }
       lineStart = from;
       lineEnd = to;
       if (timeline && !mapHost.hidden) timeline.paint(t, from, to);

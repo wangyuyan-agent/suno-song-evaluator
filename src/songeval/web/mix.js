@@ -1,5 +1,20 @@
 "use strict";
 
+// 仅向合成线程发送本块内的弯音，保留块首已生效的最后一条。
+function bendBlock(points, start, end) {
+  if (!points?.length) return;
+  const after = (t) => {
+    let lo = 0, hi = points.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (points[mid].time <= t) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  };
+  return points.slice(Math.max(0, after(start) - 1), after(end));
+}
+
 // 当前乐句最多 30 秒、6 个声部。音频只在本页面解码，用户手势之前不连接扬声器。
 // 同一时间块的所有声部相邻传输，网络无需为每个乐器、每两秒重新往返。
 class ScoreBuffer {
@@ -299,6 +314,7 @@ window.PartRenderer = class PartRenderer {
         start,
         end,
         offset: data.offset,
+        bends: bendBlock(part.bends, start, end),
         percussion: part.percussion,
       });
     }).then(({ output, rate }) => {

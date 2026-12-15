@@ -518,6 +518,59 @@ input[type="radio"] {
   line-height: 1.8;
 }
 
+/* 模型与候选分开切换，历史方案仍可直接查看。 */
+.plan-versions > .model-picker {
+  padding: 16px clamp(14px, 2.3vw, 36px);
+  border-bottom: 1px solid var(--line);
+}
+.ear-page .plan-stage > .section {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+}
+.model-picker {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+.model-picker[hidden] { display: none; }
+.model-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+.model-option {
+  display: inline-flex;
+  align-items: baseline;
+  justify-content: center;
+  gap: 8px;
+  padding: 10px 16px;
+  border-radius: 10px;
+  border: 1px solid var(--line-strong);
+  color: var(--ink);
+  background: var(--surface);
+  font-size: 14px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+.model-option:hover { border-color: var(--mint-edge); }
+.model-option small, .model-saved { font-size: 12px; color: var(--ink-muted); }
+.model-option[aria-pressed="true"] {
+  border-color: var(--mint-edge);
+  color: var(--mint-ink);
+  background: var(--mint);
+  box-shadow: inset 0 0 0 1px var(--mint-edge);
+}
+.model-saved::before { content: "✓ "; }
+.model-option[aria-pressed="true"] small, .model-option .model-saved { color: var(--accent); }
+.ear-page .model-hint { font-size: 13px; margin: 0; color: var(--ink-soft); }
+@media (max-width: 730px) {
+  .model-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+  .model-options:has(:nth-child(4)) { grid-template-columns: 1fr 1fr; }
+  .model-option { flex-direction: column; align-items: center; gap: 2px; padding: 8px 3px; font-size: 13px; }
+}
+
 /* 制作谱页中的英文栏位和设置与 Suno Advanced 一一对应。 */
 .score-sheet {
   --score-line: var(--line);

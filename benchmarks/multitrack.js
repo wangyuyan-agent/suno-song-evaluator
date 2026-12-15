@@ -50,7 +50,7 @@ async (anchor) => {
         });
       }
       await page.addInitScript(() => {
-        const start = AudioBufferSourceNode.prototype.start, connect = AudioNode.prototype.connect;
+        const { start, stop } = AudioBufferSourceNode.prototype, connect = AudioNode.prototype.connect;
         const trace = window.trace = { starts: [], states: [], tick: 0, firstAudio: 0, plays: 0 };
         const now = () => performance.now();
         const live = new Map();
@@ -110,10 +110,18 @@ async (anchor) => {
           this.addEventListener("ended", () => live.delete(this));
           return start.call(this, when, offset, ...rest);
         };
+        // ended 事件可能晚于音频时钟，不把已到停止时刻的旧音源计入同步检查。
+        AudioBufferSourceNode.prototype.stop = function (at = 0) {
+          const result = stop.call(this, at);
+          const record = live.get(this);
+          if (record) record.stop = at;
+          return result;
+        };
         window.sample = () => {
           const tracks = renderer?.score?.tracks;
           const at = ctx?.currentTime ?? 0;
-          const active = [...live.values()].filter((v) => v.when <= at && at < v.end);
+          const active = [...live.values()].filter((v) =>
+            v.when <= at && at < v.end && at < (v.stop ?? Infinity));
           meter?.getFloatTimeDomainData(samples);
           const rms = Math.sqrt(samples.reduce((s, x) => s + x * x, 0) / samples.length);
           if (rms > 1e-5 && !trace.firstAudio) trace.firstAudio = now() - trace.tick;
@@ -147,11 +155,14 @@ async (anchor) => {
       const n = job.instruments.length, ids = Array.from({ length: n }, (_, i) => i);
       const stats = { voices: n, latency: [], checks: 0, drift: 0, peakRms: 0 };
       const verify = async (expected) => {
-        await page.waitForFunction((wanted) => {
-          const live = window.sample().active.map((a) => a.id).sort();
-          return live.join() === wanted.join();
+        // 成员与时钟偏差取同一帧，避免跨越切换边界后测到下一组。
+        const snapshot = await page.waitForFunction((wanted) => {
+          const state = window.sample();
+          const live = state.active.map((a) => a.id).sort();
+          return live.join() === wanted.join() && state;
         }, expected, { timeout: 6000 });
-        const { active, rms, extra } = await sample();
+        const { active, rms, extra } = await snapshot.jsonValue();
+        await snapshot.dispose();
         const times = active.map((a) => a.origin);
         const drift = Math.max(...times) - Math.min(...times);
         check(extra <= 1, "出现横向滚动");

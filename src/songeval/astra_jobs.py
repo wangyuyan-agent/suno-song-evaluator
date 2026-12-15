@@ -141,16 +141,11 @@ class Studio:
     def list(self, project_id: str) -> list[dict]:
         with self.db.transaction() as c:
             rows = c.execute(
-                """SELECT id,mode,created_at,
-                            CASE WHEN mode='production' AND state='succeeded'
-                              AND json_extract(result,'$.production.version') IS NOT 1
-                              AND NOT (json_extract(result,'$.production.version') IS ?
-                                AND json_extract(result,'$.production.suno_model') IS ?)
-                              THEN 'failed' ELSE state END AS state,step,total,error,
+                """SELECT id,mode,created_at,state,step,total,error,
                             json_extract(spec,'$.review_id') AS review_id,
-                            CASE WHEN mode='production' THEN
-                              json_extract(result,'$.production.suno_model')
-                            END AS suno_model,
+                            json_extract(result,'$.production.version') AS plan_version,
+                            json_extract(result,'$.production.suno_model') suno_model,
+                            json_extract(spec,'$.suno_model') AS requested_model,
                             CASE WHEN mode='parts' AND state='succeeded' THEN
                               (SELECT json_group_array(json_extract(p.value,'$.name'))
                                  FROM json_each(result,'$.parts') p) END AS instruments,
@@ -158,14 +153,16 @@ class Studio:
                               json_extract(spec,'$.excerpts[0]') END AS excerpt,
                             json_array_length(receipts) AS completed FROM astra_jobs
                             WHERE project_id=? ORDER BY created_at DESC""",
-                (
-                    astra_production.PLAN_VERSION,
-                    astra_production.SUNO_MODEL,
-                    project_id,
-                ),
+                (project_id,),
             ).fetchall()
         items = [dict(row) for row in rows]
         for item in items:
+            requested = item.pop("requested_model")
+            if not astra_production.supported(item["plan_version"], item["suno_model"]):
+                if item["mode"] == "production" and item["state"] == "succeeded":
+                    item["state"] = "failed"
+                item["suno_model"] = requested if item["plan_version"] is None else None
+                item["plan_version"] = None
             if item["excerpt"]:
                 item["excerpt"] = json.loads(item["excerpt"])
             if item["instruments"]:
@@ -200,12 +197,8 @@ class Studio:
         # 不将未经提示词完整性校验的文本提供给复制或导出入口。
         result = item["result"] or {}
         plan = result.get("production", {})
-        if "production" in result and not (
-            plan.get("version") == 1
-            or (
-                plan.get("version") == astra_production.PLAN_VERSION
-                and plan.get("suno_model") == astra_production.SUNO_MODEL
-            )
+        if "production" in result and not astra_production.supported(
+            plan.get("version"), plan.get("suno_model")
         ):
             reason = "旧方案未通过提示词完整性检查，请从原听评补做。"
             if item["mode"] == "production":

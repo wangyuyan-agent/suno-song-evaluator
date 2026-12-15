@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Annotated, Literal
+from typing import Annotated, Literal, get_args
 
 from pydantic import Field, model_validator
 
@@ -12,10 +12,55 @@ from .models import CreativeBriefVersion, GenerationEvent
 from .util import canonical_json, content_hash
 
 Percent = Annotated[int, Field(ge=0, le=100)]
-SUNO_MODEL = "v6"
-PLAN_VERSION = 2
+SunoModel = Literal["v6.1", "v6", "v6.1-wild"]
+DEFAULT_MODEL: SunoModel = "v6.1"
+PLAN_VERSION = 3
 BATCH_SIZE = 4
 MAX_BYTES = 215_000
+
+# 顺序也是界面顺序。只有制作阶段接收目标模型，初听和选版不随之变化。
+PROFILES = {
+    "v6.1": (
+        "精细控制",
+        "逐段安排人声、伴奏和收尾，保留原有旋律与歌词。",
+        """以精确复现意图为主。写清具体声部在目标段落的进入、退让和收束，
+有依据时细化多语言咬字、对唱交接或后段音色稳定性。保留动机时优先用克制的
+Weirdness 与清晰的 Style Influence，具体起点取决于听评，别机械沿用旧参数。""",
+    ),
+    "v6": (
+        "延续旧版",
+        "沿用标准 v6 的写法，适合与原有版本做单变量对照。",
+        """沿用标准 v6 写法。让整曲 Styles 先明确最重要的主唱、配器和动机，
+再给出可独立使用的局部编辑句。优先与已知旧版设置形成单变量对照。
+不依赖新版制作标记，production_cue 和 midi_direction 都填 null。""",
+    ),
+    "v6.1-wild": (
+        "探索变化",
+        "保留辨识度，探索旋律、音色或配器的一处变化。",
+        """保留原词和最有辨识度的音乐锚点，只开放一个探索方向，如旋律走向、
+音色或乐器组合。明确哪些地方可变、哪些变化一出现就回退。模型本身变化较大，
+不要同时放宽多个滑杆，不把提高 Weirdness 或 Variety 当作必选步骤。""",
+    ),
+}
+
+
+def catalog() -> dict:
+    return {
+        "default_suno_model": DEFAULT_MODEL,
+        "suno_models": [
+            {"id": key, "label": PROFILES[key][0], "hint": PROFILES[key][1]}
+            for key in get_args(SunoModel)
+        ],
+    }
+
+
+def supported(version: int | None, model: str | None) -> bool:
+    """已保存的方案按写入时的协议校验，不能随新默认值失效。"""
+    if version == 1:
+        return model in (None, "v6-mini")
+    if version == 2:
+        return model == "v6"
+    return version == PLAN_VERSION and model in get_args(SunoModel)
 
 
 def complete_prompt(value: str) -> bool:
@@ -41,6 +86,8 @@ class Recipe(Schema):
     exclude: Text | None
     lyrics_direction: Text
     section_prompt: Text | None
+    production_cue: Text | None
+    midi_direction: Text | None
     weirdness: Percent
     weirdness_reason: Text
     style_influence: Percent
@@ -70,6 +117,10 @@ class Recipe(Schema):
             raise ValueError("英文提示词过长或可能被截断")
         if self.exclude and len(self.exclude) > 500:
             raise ValueError("排除项过长")
+        if self.production_cue and not re.fullmatch(
+            r"\[[A-Za-z][A-Za-z0-9 ,.:/()'&+\-]{2,158}\]", self.production_cue
+        ):
+            raise ValueError("段落标记必须是单个英文方括号指令")
         return self
 
 
@@ -106,15 +157,14 @@ priority 一句话说明先动哪里、为什么，protect 写具体不能损失
 melody 写旋律动机、走向和落点，phrasing 写节奏、句读、重音与留白，
 arrangement 写和声张力、配器进退或声部关系。结合具体段落或歌词，说明改法和听感目标。
 不可把想尝试的拍数或音高说成测得的事实。尊重冻结歌词和硬约束，不改字、增删词或改序。
-目标为 Suno 标准 v6（Pro / Premier），使用 Songs → Advanced。按标准版的精确控制写，
-全程固定 v6。即使原曲来自早期模型，也要重新为 v6 写清各段的动作，不照搬旧指令。
+使用 Songs → Advanced，全程固定本次指定的 Suno 目标版本。原曲的生成模型可能不同。
 把具体的音乐关系写成自然语言，先说人声与乐器的角色，再点出哪个段落怎样变化、
 哪些动机与质感要保留。区别重新生成一首歌的 Styles 和仅改一处的局部编辑指令。
 recipe.styles 是可以独立粘入 Styles 的简练英文音乐提示词，不引用候选编号、旧笔记、
 不存在的参考输入或艺人名。正向写清风格、配器、人声、曲式，以及这一处的作曲动作。
 exclude 只写英文排除词列表，无需则 null。即使界面没有 Exclude 也要让 Styles 自足。
 lyrics_direction 是中文演唱或段落操作说明，别输出改写歌词，别建议将说明粘进歌词。
-section_prompt 仅当可局部修时给出 v6 的英文自然语言编辑指令，明确从哪句或哪一段开始、
+section_prompt 仅当可局部修时给出英文自然语言编辑指令，明确从哪句或哪一段开始、
 在哪个换气点收束，只改这里，具体写出其他部分要保留什么。其余 null。
 原始 recorded 是可能跨模型的历史原始字段，缺失即未知，不可反推、宣称原参数或准确换算。
 以下数值仅作为下一轮手动实验起点，绝非评分。Weirdness 与 Style Influence 各给
@@ -132,6 +182,19 @@ experiment 是对上述起点 A 的单变量对照 B。只选一个最值得试�
 严格控制长度：Styles 只写 50–75 个英文单词，约 450 字符。不要抄全原要求，精炼重写。
 Styles A、Styles B 和 section_prompt 都必须是纯英文、以英文句点 . 结尾的完整文本，
 不用中文、引用歌词或省略号。section_prompt 限 45 个单词。Exclude 限 20 个英文词组。"""
+
+
+def prompt_for(model: SunoModel) -> str:
+    instructions = f"目标模型为 Suno {model}。\n{PROFILES[model][2]}"
+    if model != "v6":
+        instructions += """
+每份可执行的 recipe 给出 production_cue，一条只用于目标段落的英文制作指令，
+用一对方括号包住，最多 160 个 ASCII 字符。例如 [Chorus: soften the guitar]。
+仅用英文字母开头，可含空格、数字、英文逗号、句点、冒号、斜线、圆括号、直引号、
+&、+、连字符。不要写歌词，标记勿混入 Styles 或原词。lyrics_direction 说明位置。
+midi_direction 只有在需要保留具体旋律或节奏时才给出中文的可选 MIDI 引导建议，
+说明若已有核对过的 MIDI 应用哪一段，不能假设已提供文件，其他情况填 null。"""
+    return PROMPT + "\n" + instructions
 
 
 def recorded_sliders(brief: CreativeBriefVersion, event: GenerationEvent) -> dict:
@@ -201,10 +264,10 @@ def output_limit(count: int) -> int:
     return 1400 + 1800 * count
 
 
-def payload(history: dict, inputs: dict, group: list[str]) -> dict:
+def payload(history: dict, inputs: dict, group: list[str], model: SunoModel) -> dict:
     context = {
         **history,
-        "suno_model": SUNO_MODEL,
+        "suno_model": model,
         "brief": inputs[group[0]]["brief"],
         "tracks": {
             label: {
@@ -219,11 +282,11 @@ def payload(history: dict, inputs: dict, group: list[str]) -> dict:
     return context
 
 
-def produce(history: dict, inputs: dict, call) -> dict:
+def produce(history: dict, inputs: dict, call, model: SunoModel) -> dict:
     songs = {}
     groups = batches(inputs)
     for index, group in enumerate(groups, 1):
-        context = payload(history, inputs, group)
+        context = payload(history, inputs, group, model)
 
         def checked(result: SunoPlan, context=context):
             tracks = context["tracks"]
@@ -234,11 +297,18 @@ def produce(history: dict, inputs: dict, call) -> dict:
                     raise AstraError("Suno 方案引用了其他版本或不存在的片段。")
                 if context["decision"] == "abstain" and song.action != "verify":
                     raise AstraError("证据不足时需先复听，不能给出生成指令。")
+                if recipe := song.recipe:
+                    if model == "v6" and (
+                        recipe.production_cue or recipe.midi_direction
+                    ):
+                        raise AstraError("标准 v6 方案包含不适用的新版提示。")
+                    if model != "v6" and not recipe.production_cue:
+                        raise AstraError("作曲方案缺少目标段落的制作标记。")
             return result.songs
 
         directions = call(
-            f"Suno 作曲方案 · {index}/{len(groups)}",
-            PROMPT,
+            f"Suno {model} 作曲方案 · {index}/{len(groups)}",
+            prompt_for(model),
             context,
             [],
             SunoPlan,
@@ -259,7 +329,7 @@ def produce(history: dict, inputs: dict, call) -> dict:
             }
     return {
         "version": PLAN_VERSION,
-        "suno_model": SUNO_MODEL,
+        "suno_model": model,
         "decision": history["decision"],
         "songs": songs,
     }

@@ -871,7 +871,7 @@ window.Notation = (() => {
       const paint = () => {
         score?.paint(cursor, highlight);
         const from = current.start_s + page * seconds;
-        parts.paint(cursor, from, Math.min(from + seconds, current.end_s));
+        parts.paint(cursor, from, Math.min(from + seconds, current.end_s), playing());
         const time = clock(cursor);
         if (stamp.textContent !== time || !slot.hasAttribute("aria-valuenow")) {
           stamp.textContent = time;

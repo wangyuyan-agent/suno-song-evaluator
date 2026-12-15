@@ -113,6 +113,52 @@ window.createAstraWorkspace = ({
 
   function view(ctx, navigate) {
     const base = `/projects/${encodeURIComponent(ctx.project.id)}/astra`;
+    const profiles = ctx.astra.suno_models;
+    const defaultModel = ctx.astra.default_suno_model;
+    const modelOf = (row) => {
+      const plan = row.result?.production;
+      if ((plan?.version ?? row.plan_version) === 1) return "v6-mini";
+      return plan?.suno_model || row.suno_model || row.spec?.suno_model;
+    };
+    function modelPicker(initial, onChange, saved = new Map()) {
+      const items = [...profiles];
+      if (saved.has("v6-mini"))
+        items.push({ id: "v6-mini", label: "历史", hint: "保留旧版参数，仅供查看与导出。" });
+      const buttons = box("model-options");
+      buttons.setAttribute("role", "group");
+      buttons.setAttribute("aria-label", "Suno 目标模型");
+      const hint = line("", "model-hint");
+      hint.setAttribute("aria-live", "polite");
+      const panel = box("model-picker", buttons, hint);
+      const choose = (id) => {
+        const profile = items.find((item) => item.id === id);
+        panel.dataset.model = id;
+        hint.textContent = profile.hint;
+        for (const b of buttons.children)
+          b.setAttribute("aria-pressed", String(b.dataset.model === id));
+      };
+      for (const item of items) {
+        const b = el("button", {
+          type: "button",
+          className: "model-option",
+          dataset: { model: item.id },
+          on: {
+            click() {
+              if (panel.dataset.model === item.id) return;
+              choose(item.id);
+              onChange?.(item.id);
+            },
+          },
+        }, [
+          bold(item.id === "v6" ? "v6.0" : item.id),
+          small(item.label),
+          saved.has(item.id) ? el("span", { className: "model-saved", text: "已生成" }) : null,
+        ]);
+        buttons.append(b);
+      }
+      choose(items.some((p) => p.id === initial) ? initial : defaultModel);
+      return panel;
+    }
     const post = (path, body) => api(base + path, { method: "POST", body: JSON.stringify(body) });
     const candidate = (key) => findCandidate(ctx, key);
     const name = (key) =>
@@ -226,9 +272,10 @@ window.createAstraWorkspace = ({
       if (follow || direct) prep.soon(panel, () => prepare(span), direct ? 5 : 60);
       return prep.intent(panel, () => prepare(span));
     };
-    const sheetFor = (job, display = (s) => s, add, recheck) =>
+    const sheetFor = (job, display = (s) => s, add, recheck, preferredTrack) =>
       window.createSunoSheet({
         plan: job.result.production,
+        preferredTrack,
         ctx,
         el,
         button,
@@ -344,18 +391,21 @@ window.createAstraWorkspace = ({
     function options() {
       history.replaceChildren(
         option("", "新一轮听评"),
-        ...records.map((j) => option(j.id, `${when(j)} · ${modes[j.mode]} · ${states[j.state]}`))
+        ...records.map((j) => {
+          const target = modelOf(j);
+          return option(j.id, [when(j), modes[j.mode], target, states[j.state]].filter(Boolean).join(" · "));
+        })
       );
       toolbar.hidden = !records.length;
     }
     history.addEventListener("change", () => (history.value ? open(history.value) : compose()));
 
-    async function preview(spec, trigger) {
+    async function preview(spec, trigger, currentScope = () => true) {
       trigger.disabled = true;
       const ticket = epoch;
       try {
         const q = await post("/preview", spec);
-        if (ticket !== epoch) return;
+        if (ticket !== epoch || !currentScope()) return;
         const modal = el("dialog", { className: "ear-modal", "aria-label": "确认本次外发和费用" });
         const budget = el("input", {
           type: "number",
@@ -632,11 +682,15 @@ window.createAstraWorkspace = ({
       });
       setBounds(prior.reference);
       const makePlan = el("input", { type: "checkbox", checked: prior.include_production ?? true });
+      const model = modelPicker(prior.suno_model || (prior.include_production ? "v6" : defaultModel));
+      model.hidden = !makePlan.checked;
+      makePlan.addEventListener("change", () => { model.hidden = !makePlan.checked; });
       const next = action(
         "预览用量与发送内容",
         () => {
           const r = reference();
           if (refs.value && !r) return;
+          const targetModel = makePlan.checked ? model.dataset.model : null;
           preview(
             {
               mode: "review",
@@ -645,8 +699,10 @@ window.createAstraWorkspace = ({
               intent: intent.value.trim(),
               reference: r,
               include_production: makePlan.checked,
+              ...(targetModel ? { suno_model: targetModel } : {}),
             },
-            next
+            next,
+            () => (makePlan.checked ? model.dataset.model : null) === targetModel
           );
         },
         "primary"
@@ -672,10 +728,11 @@ window.createAstraWorkspace = ({
                   "",
                   bold("选版后附上 Suno 作曲方案"),
                   line(
-                    "按标准 v6 逐版给出写法、提示词与 Advanced 参数。另计文字请求，可在下一步核对。"
+                    "只生成所选模型的方案。其他版本可沿用这轮笔记补做，另计文字请求。"
                   )
                 ),
-              ])
+              ]),
+              model
             )
           )
         ),
@@ -807,11 +864,14 @@ window.createAstraWorkspace = ({
                   "ear-back",
                   action("回到这次整组听评", () => open(job.result.review_id))
                 ),
-                sheetFor(job)
+                planPanel(job)
               );
             } else renderFollowup(job);
           } else {
-            const again = action("核对并继续", () => preview(job.spec, again), "primary");
+            const repeatSpec = { ...job.spec };
+            if (job.mode === "production" || repeatSpec.include_production)
+              repeatSpec.suno_model ||= "v6";
+            const again = action("核对并继续", () => preview(repeatSpec, again), "primary");
             contents.append(
               section(
                 states[job.state],
@@ -899,6 +959,73 @@ window.createAstraWorkspace = ({
       );
     }
 
+    // 一轮听评可以有多种制作方案。切换模型仅读取同一轮的结果，不发起生成。
+    function planPanel(job, display, add, recheck) {
+      const parent = (r) => r.mode === "review" ? r.id :
+        r.mode === "production" ? r.review_id || r.spec?.review_id || r.result?.review_id : null;
+      const review = parent(job);
+      const saved = new Map();
+      for (const row of records) {
+        if (parent(row) !== review || row.state !== "succeeded") continue;
+        if (!row.plan_version && !row.result?.production) continue;
+        const key = modelOf(row);
+        if (key && !saved.has(key)) saved.set(key, row);
+      }
+      if (job.result.production) saved.set(modelOf(job), job);
+      const initial = job.mode === "production" ? modelOf(job)
+        : profiles.find(({ id }) => saved.has(id))?.id || saved.keys().next().value || modelOf(job);
+      const stage = box("plan-stage");
+      const panel = box("section plan-versions");
+      panel.id = "ear-production";
+      const picker = modelPicker(initial, (model) => {
+        stop();
+        show(model);
+      }, saved);
+      panel.append(picker, stage);
+      let generation = 0, preferredTrack;
+      async function show(model) {
+        const ticket = ++generation;
+        const current = () => ticket === generation && panel.isConnected;
+        preferredTrack = stage.querySelector('.score-tabs [aria-pressed="true"]')?.dataset.track || preferredTrack;
+        let row = saved.get(model);
+        if (!row) {
+          const more = action(
+            "预览 " + model + " 方案用量",
+            () => preview({ mode: "production", review_id: review, suno_model: model }, more, current),
+            "primary"
+          );
+          stage.replaceChildren(section(
+            "Suno 作曲方案",
+            "沿用本轮听评",
+            box("ear-pad ear-form",
+              job.result.production_error && (job.spec.suno_model || "v6") === model
+                ? errorBox(job.result.production_error) : null,
+              line("用本轮笔记补做 " + model + " 的写法与参数。只发送文字，不重传录音，确认后才会生成。"),
+              box("ear-actions", more)
+            )
+          ));
+          return;
+        }
+        if (!row.result) {
+          stage.replaceChildren(line("读取已生成的方案…", "ear-pad"));
+          try {
+            row = await api(base + "/jobs/" + encodeURIComponent(row.id));
+            if (!current()) return;
+            if (row.state !== "succeeded" || parent(row) !== review ||
+                !row.result?.production || modelOf(row) !== model) throw new Error();
+            saved.set(model, row);
+          } catch {
+            if (current()) stage.replaceChildren(box("ear-pad ear-actions",
+              line("暂时无法读取已生成的方案。"), action("重新读取", () => show(model))));
+            return;
+          }
+        }
+        stage.replaceChildren(sheetFor(row, display, add, recheck, preferredTrack));
+      }
+      show(picker.dataset.model);
+      return panel;
+    }
+
     function renderReview(job, showQueue) {
       const { tracks, verdict: v } = job.result;
       const byLabel = new Map(Object.entries(tracks).map(([key, track]) => [track.label, key]));
@@ -932,13 +1059,13 @@ window.createAstraWorkspace = ({
       }[v.decision];
       const policy = ctx.latest_report?.recommendation?.recommended_artifact_id;
       const final = ctx.latest_release_decision?.recommendation?.user_final_choice;
-      const jump = (s) => {
+      const jump = (s, behavior = "auto") => {
         const target = document.getElementById(s);
         if (!target) return;
         const focus = target.matches("details") ? target.querySelector("summary") : target;
         if (focus === target) focus.tabIndex = -1;
         focus.focus({ preventScroll: true });
-        target.scrollIntoView({ block: "start" });
+        target.scrollIntoView({ block: "start", behavior });
       };
       const toSheet = action("Suno 作曲方案", () => jump("ear-production"), "primary");
       toSheet.classList.add("plan-jump");
@@ -1261,83 +1388,10 @@ window.createAstraWorkspace = ({
       clips.id = "ear-alignment";
       contents.append(clips);
       const revision = revisionForm(tracks, pickKey, job.spec.target_brief_id);
-      const showPlan = (source) => {
-        const panel = sheetFor(source, display, add, revision.selectBaseline);
-        if (location.hash === "#ear-production")
-          requestAnimationFrame(() => panel.isConnected && jump("ear-production"));
-        return panel;
-      };
-      const embedded = job.result.production;
-      if (embedded?.suno_model === "v6") contents.append(showPlan(job));
-      else {
-        const plans = records.filter(
-          (r) =>
-            r.mode === "production" &&
-            r.state === "succeeded" &&
-            (r.review_id || r.spec?.review_id) === job.id
-        );
-        const standard = plans.find(
-          (r) => (r.suno_model || r.result?.production?.suno_model) === "v6"
-        );
-        const child = standard || (!embedded && plans[0]);
-        const more = action(
-          embedded || child ? "预览 v6 方案用量" : "预览作曲方案用量",
-          () => preview({ mode: "production", review_id: job.id }, more),
-          "primary"
-        );
-        const placeholder = section(
-          "Suno 作曲方案",
-          "依据本轮已核验的笔记",
-          box(
-            "ear-pad ear-form",
-            job.result.production_error ? errorBox(job.result.production_error) : null,
-            line(
-              "按标准 v6 逐版整理旋律、编配和演唱建议，附上可粘贴的 Styles 与单变量对照。只发送文字。"
-            ),
-            box("ear-actions", more)
-          )
-        );
-        placeholder.id = "ear-production";
-        contents.append(placeholder);
-        const addLegacy = (container, source, collapsed) => {
-          const old = () => {
-            const archive = sheetFor(source, display, add, revision.selectBaseline);
-            archive.removeAttribute("id");
-            return archive;
-          };
-          if (!collapsed) {
-            container.append(old());
-            return;
-          }
-          const toggle = disclosure("查看原听评的 v6-mini 历史方案");
-          toggle.addEventListener("toggle", () => {
-            if (toggle.open && toggle.childElementCount === 1) toggle.append(old());
-          });
-          container.append(toggle);
-        };
-        if (embedded && !child) addLegacy(placeholder, job, false);
-        if (child) {
-          more.disabled = true;
-          api(base + "/jobs/" + encodeURIComponent(child.id))
-            .then((source) => {
-              if (!placeholder.isConnected) return;
-              more.disabled = false;
-              if (source.result?.review_id !== job.id || !source.result.production) return;
-              if (source.result.production.suno_model === "v6") {
-                const panel = showPlan(source);
-                if (embedded) addLegacy(panel, job, true);
-                placeholder.replaceWith(panel);
-              } else addLegacy(placeholder, source, false);
-            })
-            .catch(() => {
-              more.disabled = false;
-              if (placeholder.isConnected) {
-                if (embedded) addLegacy(placeholder, job, false);
-                toast("未能读取作曲方案，请从历史记录重新打开。", "error");
-              }
-            });
-        }
-      }
+      const plans = planPanel(job, display, add, revision.selectBaseline);
+      contents.append(plans);
+      if (location.hash === "#ear-production")
+        requestAnimationFrame(() => plans.isConnected && jump("ear-production", "instant"));
       const edits = box("ear-pad ear-form");
       v.edits.forEach((e) => {
         const m = points.get(e.moment);
@@ -1380,7 +1434,7 @@ window.createAstraWorkspace = ({
         small("在 Suno 中自行操作，保留原版回退。下方可带原版一起复核。"),
         revision.node
       );
-      const editSection = section("修改与保留", "Suno v6 · 只提供建议", edits);
+      const editSection = section("修改与保留", "通用听感建议 · 各模型的具体写法见作曲方案", edits);
       editSection.id = "ear-edits";
       contents.append(editSection);
       const picker = el(

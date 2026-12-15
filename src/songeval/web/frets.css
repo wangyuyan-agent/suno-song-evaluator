@@ -100,7 +100,19 @@
 }
 .fret-bar.octave::before { top: 25%; }
 .fret-bar.octave::after { top: 75%; }
-.fret-wire { background: #60786696; z-index: 1; }
+.fret-wire {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  height: 20px;
+  fill: none;
+  stroke: #60786696;
+  pointer-events: none;
+  z-index: 1;
+}
+.fret-wire .sounding { stroke: var(--lit); stroke-width: 1.9; }
+.fret-tab path.sounding { color: var(--lit); stroke-width: 1.15; }
+.fret-dot.current { pointer-events: none; }
 .fret-tuning { font-family: Georgia, serif; font-size: 12px; }
 .fret-dot {
   display: grid;

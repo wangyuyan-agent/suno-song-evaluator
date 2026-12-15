@@ -62,3 +62,32 @@ test("超过弦数时不会挤占正在发声的弦，休止后可以重用", as
         assert.ok(p.note.start_s >= note.end_s || p.note.end_s <= note.start_s);
   }
 });
+
+test("弦振由起音和播放时钟决定，空弦固定，弯音沿品位移动，休止后归零", async () => {
+  const { stringMotion } = await guide;
+  const p = { note: event(77, 2, 4), fret: 18, string: 2 };
+  const at = (t, bend = 0) => stringMotion(p, t, 5, 18, bend);
+  assert.equal(at(1.99), null);
+  assert.equal(at(4), null);
+  assert.equal(stringMotion(p, 2, 1, 7), null);
+  const hit = at(2);
+  assert.match(hit.path, /^M0 0L750\.0 .*C.* 1000 0$/);
+  assert.notEqual(at(2.065).path, hit.path);
+  assert.ok(Math.abs(at(2.6).y) < Math.abs(hit.y) / 10);
+  assert.ok(+at(3, 2).y < -4 && +at(3, -2).y > 4);
+  assert.deepEqual(at(2), hit);
+  const open = stringMotion({ ...p, fret: 0 }, 2, 5, 18);
+  assert.equal(+open.y, 0);
+  assert.match(open.path, /^M0 0C.* 1000 0$/);
+});
+
+test("扫弦按各弦起音依次响应，同品复拨重置衰减", async () => {
+  const { arrange, stringMotion } = await guide;
+  const notes = [event(42, 0, 0.4), event(47, 0.04), event(52, 0.09), event(42, 0.4)];
+  const { positions } = arrange({ name: "吉他", notes });
+  const paths = (t) => notes.map((n) => stringMotion(positions.get(n), t, 1, 15));
+  for (const [t, n] of [[0,1], [0.04,2], [0.09,3], [0.4,3], [1,0]])
+    assert.equal(paths(t).filter(Boolean).length, n);
+  assert.equal(paths(0)[0].path, paths(0.4)[3].path);
+  assert.ok(Math.abs(paths(0.399)[0].y) < 0.1);
+});

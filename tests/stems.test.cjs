@@ -257,3 +257,36 @@ test("WAV 解码失败和过大分块只返回可重试的读取错误", async (
     assert.equal(result.output, undefined);
   }
 });
+
+test("跨轨弯音轮与 RPN 范围按通道生效，试听跨块保持相位", async () => {
+  const controls = [
+    0, 176, 101, 0, 0, 100, 0, 0, 6, 12,
+    48, 224, 0, 96, 48, 0, 64, 48, 0, 0, 24, 176, 121, 0,
+  ];
+  const notes = [
+    0, 192, 25, 0, 144, 69, 84, 0, 145, 60, 72,
+    96, 144, 67, 84, 96, 128, 69, 0, 0, 67, 0, 0, 129, 60, 0,
+  ];
+  const { parts } = await parse([midi(controls, notes)], 100, 101, 100);
+  const { performance: events, bends } = parts[0];
+  assert.deepEqual(bends.map((b) => [b.time, b.semitones]), [
+    [100.25, 6], [100.5, 0], [100.75, -12], [100.875, 0],
+  ]);
+  assert.equal(parts[1].bends, undefined);
+  const pcm = async (start, end, points) =>
+    (await render({ events, bends: points, start, end })).output[0];
+  const full = await pcm(100, 101, bends);
+  const plain = await pcm(100, 101);
+  assert.ok(full.slice(0, 8000).every((s, i) => s === plain[i]));
+  assert.ok(full.slice(8100, 15800).some((s, i) => Math.abs(s - plain[i + 8100]) > 0.01));
+  const suffix = await pcm(100.625, 101, bends.slice(1));
+  assert.ok(suffix.every((s, i) => Math.abs(s - full[i + 20000]) < 1e-6));
+});
+
+test("默认弯音范围、起始弯音与同刻回中不改变原谱品位", async () => {
+  const score = midi([0, 224, 0, 96, 0, 144, 65, 80, 48, 224, 0, 0, 0, 0, 64, 48, 128, 65, 0]);
+  const { parts: [guitar] } = await parse([score]);
+  assert.deepEqual(guitar.bends.map((b) => b.semitones), [1, 0]);
+  assert.equal(guitar.notes[0].midi, 65);
+  assert.equal(guitar.notes[0].end_s, 0.5);
+});
