@@ -78,6 +78,8 @@ uv run song-eval --help
 
 See the [local performance report](docs/performance.md) for measured first
 and repeat requests, browser traffic, media storage, and regression checks.
+The [verification matrix](docs/requirements-matrix.md#v06-playback-and-production-plans)
+maps each playback and production feature to its tests and manual checks.
 Analysis benchmarks use a temporary database copy. Playback benchmarks
 measure the selected local or remote project in an isolated browser context.
 

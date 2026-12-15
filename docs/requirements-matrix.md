@@ -1,8 +1,8 @@
 # Requirements and verification matrix
 
-This matrix maps the frozen v0.1 invariants and the v0.2/v0.3 functional-closure
-requirements to implementation and tests. A green command alone is not
-completion evidence; the named tests must exercise the corresponding invariant.
+Use this matrix to find the code and checks for a behavior, from the frozen
+v0.1 invariants through synchronized playback and production plans. Each row
+identifies what to verify. Browser checks need a project with the listed data.
 
 | Requirement | Implementation | Verification |
 |---|---|---|
@@ -91,3 +91,15 @@ completion evidence; the named tests must exercise the corresponding invariant.
 | Time-aligned upper and lower pitches from local recordings | `note_trace.py`, `notation.js` | `test_note_trace.py` covers notes, noise, edges and M4A. `test_api.py` checks trusted media roots |
 | Instrument staves, local stem import and opt-in mix attribution | `astra_parts.py`, `parts.js`, `stems.js` | `test_astra.py` checks selection, evidence and MIDI export. `stems.test.cjs` checks local MIDI and WAV parsing |
 | Native browser playback of the home overture | `overture.py`, `notation.js`, `api.py` | `test_api.py` checks WAV data and range requests |
+
+## v0.6 playback and production plans
+
+| Behavior | Implementation | How to verify |
+|---|---|---|
+| Keep the loop and retained voices in sync while changing the mix | `timeline.js`, `parts.js`, `mix.js` | Run `benchmarks/multitrack.js` with `all=1&timeline=1`. Repeat with `viewport=mobile`. Check loop bounds, retained source start times and requests after the selected excerpt is ready. |
+| Send the selected interval of the original recording to the right review | `notation.js`, `astra.js` | Manually add the same interval twice while soloing a part. Check that the queue contains one original clip, stays separate from other reviews and clears when leaving the listening room. |
+| Keep the timeline and fretboard out of blind listening | `api.py`, `index.html` | `tests/test_api.py` checks which assets the project and blind pages load. |
+| Suggest playable guitar and bass positions, including chords and repeated notes | `frets.js`, `notation.js` | `tests/frets.test.cjs` checks tuning, string conflicts, unassigned pitches and attack timing. `benchmarks/frets.js` checks the guitar view during playback, pause and reduced motion. |
+| Keep local MIDI pitch bends audible and visible across playback blocks | `stems.js`, `mix.js`, `frets.js` | `tests/stems.test.cjs` checks channel, range and phase continuity. Use the [six-string example](performance.md#吉他跟奏与弯音) to check the rendered audio and moving strings together. |
+| Change the Suno target without changing the listening verdict | `astra_review.py`, `astra_production.py`, `astra_jobs.py` | `tests/test_astra.py` uses a simulated provider to check target-specific confirmation, text-only supplements, cache isolation and recovery after invalid output. |
+| Reopen saved plans and preview missing targets without submitting a job | `astra.js`, `studio.js`, `astra_report.py`, `cli.py` | `benchmarks/suno.js` checks saved plans, the default target and preview fingerprints. `tests/test_astra.py` also checks CLI defaults and historical Markdown exports. |
