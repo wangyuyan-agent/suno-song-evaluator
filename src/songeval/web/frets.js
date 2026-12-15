@@ -101,7 +101,18 @@ export function stringMotion(p, t, first, count, bend = 0) {
   const b = Math.min(10, Math.max(-10, 0.33 * y + wave - harmonic));
   const path = "M0 0" + start + "C" + (x + dx).toFixed(1) + " " + a.toFixed(2) +
     " " + (x + 2 * dx).toFixed(1) + " " + b.toFixed(2) + " 1000 0";
-  return { path, y: y.toFixed(2) };
+  return { path, y: y.toFixed(2), ripple: (0.65 * wave + y * 0.55).toFixed(2) };
+}
+
+// 六线谱只在品号旁轻微起伏。保持品号、读谱游标和点击坐标固定。
+function rippleAt(row, ripple) {
+  if (!ripple) return row.rest;
+  const x = row.x;
+  const from = row.right - x >= 36 ? x + 7 : Math.max(row.left, x - 86);
+  const to = from > x ? Math.min(row.right, from + 80) : x - 7;
+  const mid = (from + to) / 2;
+  return "M" + row.left + " 0H" + from + "C" + mid + " " + ripple +
+    " " + mid + " " + ripple + " " + to + " 0H" + row.right;
 }
 
 const plans = new WeakMap();
@@ -138,8 +149,14 @@ export function createGuide({ host, node, control, pitchName, changed, cursor, g
     const animate = playing && !reduced.matches && !document.hidden;
     const bends = track.bends;
     const bend = bends?.length ? bends[lowerBound(bends, t + 1e-8) - 1]?.semitones ?? 0 : 0;
-    for (const wire of wires) {
+    for (let i = 0; i < wires.length; i++) {
+      const wire = wires[i], row = rows[i];
       const shape = animate && wire.pos ? stringMotion(wire.pos, t, startFret, count, bend) : null;
+      const tabPath = rippleAt(row, shape?.ripple);
+      if (tabPath !== row.path) {
+        row.path = tabPath;
+        row.line.setAttribute("d", tabPath);
+      }
       const path = shape?.path ?? straight;
       if (path === wire.path) continue;
       wire.path = path;
@@ -229,7 +246,8 @@ export function createGuide({ host, node, control, pitchName, changed, cursor, g
       return { line, path: straight };
     });
     board.style.gridTemplateColumns = "35px repeat(" + count + ", minmax(0, 1fr))";
-    board.style.gridTemplateRows = "18px repeat(" + open.length + ", 21px)";
+    // 上推时为第一弦品号留白，避免相邻弦同品的圆点碰撞。
+    board.style.gridTemplateRows = "24px repeat(" + open.length + ", 25px)";
     board.replaceChildren(grid);
   }
   function paint(time, active) {
@@ -240,12 +258,16 @@ export function createGuide({ host, node, control, pitchName, changed, cursor, g
     next.textContent = upcoming.length ? "下一音  " + describe(upcoming) : "本段末尾";
     back.disabled = !destination(-1, time);
     forward.disabled = !upcoming.length;
-    for (const [pos, el] of tabMarks) el.classList.toggle("playing", positions.includes(pos));
+    for (const [pos, el, x] of tabMarks) {
+      const active = positions.includes(pos);
+      el.classList.toggle("playing", active);
+      if (active) rows[pos.string - 1].x = x;
+    }
     drawBoard(positions, upcoming);
     // 同弦同品的连续拨奏显示相同，但新起音要重置振动时间。
     wires.forEach((wire, i) => {
       wire.pos = positions.find((p) => p.string === i + 1);
-      rows[i].classList.toggle("sounding", !!wire.pos);
+      rows[i].line.classList.toggle("sounding", !!wire.pos);
     });
     if (previous.current === now.textContent && previous.next === next.textContent) return;
     previous.current = now.textContent;
@@ -299,7 +321,9 @@ export function createGuide({ host, node, control, pitchName, changed, cursor, g
       });
       for (let k = 0; k < open.length; k++) {
         text(g, left - 22, y + k * 14 + 3, pitchName(open[k])[0], { "font-size": 10 });
-        rows.push(stroke(g, "M" + (left - 12) + " " + (y + k * 14) + "H" + (width - 6), 0.65));
+        const rest = "M" + (left - 12) + " 0H" + (width - 6);
+        const line = stroke(g, rest, 0.65, { transform: "translate(0 " + (y + k * 14) + ")" });
+        rows.push({ left: left - 12, right: width - 6, line, rest, path: rest });
       }
       tabMarks = [];
       for (const n of notes) {
@@ -312,7 +336,7 @@ export function createGuide({ host, node, control, pitchName, changed, cursor, g
         svg("rect", { x: -8, y: -7, width: 16, height: 14, rx: 4 }, key);
         text(key, 0, 4, String(p.fret), { "text-anchor": "middle", "font-size": 11 });
         svg("title", {}, key).textContent = posName(p);
-        tabMarks.push([p, key]);
+        tabMarks.push([p, key, n.x]);
       }
     },
     get index() { return track.index; },

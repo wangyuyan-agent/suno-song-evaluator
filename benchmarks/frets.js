@@ -89,10 +89,12 @@ async (anchor) => {
           const path = lines[Number(dot.dataset.string) - 1];
           const d = path?.getAttribute("d");
           if (!path?.classList.contains("sounding") || !d.includes("C")) continue;
+          const tab = host.closest("phrase-score").querySelectorAll(".fret-tab path")[+dot.dataset.string - 1];
+          const ripple = tab?.getAttribute("d");
           const last = window.lastWire;
-          window.lastWire = { dot, d };
-          if (last?.dot === dot && last.d !== d &&
-              host.closest("phrase-score").querySelector(".fret-tab path.sounding"))
+          window.lastWire = { dot, d, ripple };
+          if (last?.dot === dot && last.d !== d && last.ripple !== ripple &&
+              ripple?.includes("C") && tab.classList.contains("sounding"))
             return { wires: lines.length, string: +dot.dataset.string, fret: +dot.dataset.fret };
         }
         return false;
@@ -100,8 +102,8 @@ async (anchor) => {
       const motion = await moving.jsonValue();
       await moving.dispose();
       check(motion.wires === 6, "吉他弦数不正确");
-      const flat = () => panel.locator(".fret-wire path").evaluateAll((paths) =>
-        paths.length === 6 && paths.every((p) => p.getAttribute("d") === "M0 0H1000"));
+      const flat = () => score.locator(".fret-wire path, .fret-tab path").evaluateAll((paths) =>
+        paths.length === 12 && paths.every((p) => !p.getAttribute("d").includes("C")));
       await score.locator(".play-score").click();
       check(await flat(), "暂停后仍有弦振");
       await score.locator(".phrase-staff").press("Home");

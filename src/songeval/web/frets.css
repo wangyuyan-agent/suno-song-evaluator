@@ -112,14 +112,15 @@
 }
 .fret-wire .sounding { stroke: var(--lit); stroke-width: 1.9; }
 .fret-tab path.sounding { color: var(--lit); stroke-width: 1.15; }
+.fret-number { align-self: start; }
 .fret-dot.current { pointer-events: none; }
 .fret-tuning { font-family: Georgia, serif; font-size: 12px; }
 .fret-dot {
   display: grid;
   place-items: center;
   justify-self: center;
-  width: 20px;
-  height: 20px;
+  width: 18px;
+  height: 18px;
   border-radius: 100%;
   background: var(--lit);
   color: white;
